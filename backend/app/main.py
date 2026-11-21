@@ -1,0 +1,617 @@
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import os
+import re
+import sqlite3
+import socket
+import sys
+import uuid
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.formparsers import MultiPartParser
+from starlette.responses import JSONResponse
+
+APP_DIR = Path(__file__).resolve().parents[1]
+if getattr(sys, "frozen", False):
+    DISTRIBUTION_DIR = Path(sys.executable).resolve().parent
+else:
+    DISTRIBUTION_DIR = APP_DIR
+load_dotenv(DISTRIBUTION_DIR / ".env", override=False)
+if os.getenv("WORTKARTEN_DATA_DIR"):
+    DATA_DIR = Path(os.environ["WORTKARTEN_DATA_DIR"])
+elif getattr(sys, "frozen", False):
+    DATA_DIR = DISTRIBUTION_DIR
+else:
+    DATA_DIR = APP_DIR / "data"
+DB_PATH = DATA_DIR / "wortkarten.sqlite3"
+ANKI_URL = os.getenv("ANKI_CONNECT_URL", "http://127.0.0.1:8765")
+BRIDGE_BIND = os.getenv("WORTKARTEN_BIND", "0.0.0.0" if getattr(sys, "frozen", False) else "127.0.0.1")
+EXTRACTION_URL = os.getenv("EXTRACTION_API_URL", "").rstrip("/")
+EXTRACTION_LABEL = os.getenv("EXTRACTION_SERVICE_NAME", "Wortkarten hosted extraction")
+LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_TSV_BYTES = 1024 * 1024
+MAX_SCAN_BODY_BYTES = MAX_IMAGE_BYTES + 1024 * 1024
+# The multipart parser otherwise rolls uploads larger than 1 MiB to a disk-backed
+# temporary file. Keep accepted scan bodies below this in-memory spool threshold.
+MultiPartParser.spool_max_size = MAX_SCAN_BODY_BYTES + 1
+MODEL_NAME = "Wortkarten Vocabulary"
+MODEL_FIELDS = ["German", "English", "French", "LanguagePair", "WortkartenID"]
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def connection():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB_PATH)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+def initialize_database() -> None:
+    with connection() as db:
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS bridge_batches (
+                id TEXT PRIMARY KEY,
+                deck_name TEXT NOT NULL,
+                language_pair TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'preview',
+                consent_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bridge_entries (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL REFERENCES bridge_batches(id) ON DELETE CASCADE,
+                german TEXT NOT NULL,
+                other TEXT NOT NULL,
+                language_pair TEXT NOT NULL,
+                duplicate INTEGER NOT NULL DEFAULT 0,
+                duplicate_note_id INTEGER,
+                duplicate_note_fields TEXT NOT NULL DEFAULT '{}',
+                state TEXT NOT NULL DEFAULT 'pending',
+                anki_note_id INTEGER,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS anki_note_mappings (
+                entry_id TEXT PRIMARY KEY,
+                note_id INTEGER NOT NULL UNIQUE,
+                deck_name TEXT NOT NULL,
+                stable_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_database()
+    yield
+
+
+app = FastAPI(title="Wortkarten local Anki bridge", version="0.2.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origin_regex=r"http://(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[a-zA-Z0-9-]+\.local):5173",
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+class ScanBodyLimit:
+    def __init__(self, application):
+        self.application = application
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") != "/api/scans" or scope.get("method") != "POST":
+            await self.application(scope, receive, send)
+            return
+        content_length = next((value for key, value in scope.get("headers", []) if key.lower() == b"content-length"), None)
+        if content_length:
+            try:
+                if int(content_length) > MAX_SCAN_BODY_BYTES:
+                    await JSONResponse({"detail": "The image upload is too large."}, status_code=413)(scope, receive, send)
+                    return
+            except ValueError:
+                await JSONResponse({"detail": "Invalid Content-Length header."}, status_code=400)(scope, receive, send)
+                return
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_SCAN_BODY_BYTES:
+                    raise RequestBodyTooLarge
+            return message
+
+        try:
+            await self.application(scope, limited_receive, send)
+        except RequestBodyTooLarge:
+            await JSONResponse({"detail": "The image upload is too large."}, status_code=413)(scope, receive, send)
+
+
+class RequestBodyTooLarge(Exception):
+    pass
+
+
+app.add_middleware(ScanBodyLimit)
+
+FRONTEND_DIST = APP_DIR.parent / "frontend" / "dist"
+if getattr(sys, "frozen", False):
+    FRONTEND_DIST = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "frontend" / "dist"
+if FRONTEND_DIST.is_dir():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="frontend-assets")
+
+
+@app.get("/", include_in_schema=False)
+def frontend_index():
+    index_path = FRONTEND_DIST / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="Frontend has not been built. Run npm run build in frontend/.")
+    return FileResponse(index_path)
+
+
+def private_addresses() -> list[str]:
+    addresses = set()
+    try:
+        for result in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            address = result[4][0]
+            if address.startswith(("10.", "192.168.")) or any(address.startswith(f"172.{octet}.") for octet in range(16, 32)):
+                addresses.add(address)
+    except socket.gaierror:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("192.0.2.1", 80))
+        address = probe.getsockname()[0]
+        probe.close()
+        if address != "0.0.0.0":
+            addresses.add(address)
+    except OSError:
+        pass
+    return sorted(addresses)
+
+
+def anki_request(action: str, params: dict | None = None) -> object:
+    try:
+        response = httpx.post(
+            ANKI_URL,
+            json={"action": action, "version": 6, "params": params or {}},
+            timeout=5.0,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Cannot reach AnkiConnect. Open Anki Desktop and verify the AnkiConnect add-on is installed.",
+        ) from exc
+    if not isinstance(payload, dict) or payload.get("error") is not None:
+        detail = payload.get("error") if isinstance(payload, dict) else "Invalid AnkiConnect response"
+        raise HTTPException(status_code=502, detail=f"AnkiConnect error: {detail}")
+    return payload.get("result")
+
+
+def ensure_note_model() -> None:
+    models = anki_request("modelNames")
+    if not isinstance(models, list):
+        raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid note-model list.")
+    if MODEL_NAME in models:
+        actual_fields = anki_request("modelFieldNames", {"modelName": MODEL_NAME})
+        if actual_fields != MODEL_FIELDS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"The Anki note type '{MODEL_NAME}' exists with incompatible fields. Rename or repair it in Anki before adding cards.",
+            )
+        return
+    anki_request(
+        "createModel",
+        {
+            "modelName": MODEL_NAME,
+            "inOrderFields": MODEL_FIELDS,
+            "cardTemplates": [
+                {
+                    "Name": "German → English / French",
+                    "Front": '<div class="label">German</div><div class="word">{{German}}</div>',
+                    "Back": '{{FrontSide}}<hr id="answer"><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
+                },
+                {
+                    "Name": "English / French → German",
+                    "Front": '<div class="label">{{LanguagePair}}</div><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
+                    "Back": '{{FrontSide}}<hr id="answer"><div class="word">{{German}}</div>',
+                },
+            ],
+            "css": ".card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}",
+        },
+    )
+
+
+def normalize(value: str) -> str:
+    plain = re.sub(r"<[^>]*>", " ", html.unescape(value))
+    return " ".join(plain.casefold().split())
+
+
+def parse_tsv(tsv: str, language_pair: str) -> list[tuple[str, str]]:
+    column = LANGUAGE_COLUMNS[language_pair]
+    rows = [line for line in tsv.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
+    if not rows:
+        return []
+    expected = ["German", column]
+    header = [cell.strip().lstrip("\ufeff") for cell in rows[0].split("\t")]
+    if header == expected:
+        rows = rows[1:]
+    elif [cell.casefold() for cell in header] in (["german", "english"], ["german", "french"]):
+        raise HTTPException(status_code=422, detail=f"The model returned the wrong language columns. Expected German and {column}.")
+    pairs: list[tuple[str, str]] = []
+    seen = set()
+    for line in rows:
+        cells = line.split("\t")
+        if len(cells) != 2:
+            raise HTTPException(status_code=422, detail="The model response was not valid two-column TSV. Please try the scan again.")
+        german, other = (cell.strip() for cell in cells)
+        if not german or not other or len(german) > 300 or len(other) > 300:
+            raise HTTPException(status_code=422, detail="The model returned an empty or too-long vocabulary field.")
+        key = (normalize(german), normalize(other))
+        if key not in seen:
+            seen.add(key)
+            pairs.append((german, other))
+    return pairs
+
+
+def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: str) -> str:
+    if not EXTRACTION_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="The hosted multimodal extraction service is not configured. Set EXTRACTION_API_URL on the bridge host.",
+        )
+    endpoint = urlparse(EXTRACTION_URL)
+    if endpoint.scheme != "https" and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise HTTPException(status_code=500, detail="The hosted extraction endpoint must use HTTPS.")
+    try:
+        response = httpx.post(
+            EXTRACTION_URL,
+            data={"language_pair": language_pair, "format": "tsv"},
+            files={"image": ("workbook-page" + {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}[content_type], image, content_type)},
+            timeout=90.0,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="The hosted extraction service timed out. No cards were added.") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="The hosted extraction service could not process this page.") from exc
+    tsv = payload.get("tsv") if isinstance(payload, dict) else None
+    if not isinstance(tsv, str):
+        raise HTTPException(status_code=502, detail="The extraction service returned an invalid response; expected a TSV string.")
+    if len(tsv.encode("utf-8")) > MAX_TSV_BYTES:
+        raise HTTPException(status_code=502, detail="The extraction service response exceeded the TSV size limit.")
+    return tsv
+
+
+def find_duplicates(deck_name: str, language_pair: str, pairs: list[tuple[str, str]]) -> list[dict | None]:
+    notes = anki_request("findNotes", {"query": f'deck:"{deck_name.replace(chr(34), chr(92) + chr(34))}"'})
+    if not isinstance(notes, list):
+        raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid note search result.")
+    if not notes:
+        return [None] * len(pairs)
+    infos = anki_request("notesInfo", {"notes": notes})
+    if not isinstance(infos, list):
+        raise HTTPException(status_code=502, detail="AnkiConnect returned invalid note details.")
+    available = {"english", "french"}
+    other_field = LANGUAGE_COLUMNS[language_pair].casefold()
+    if other_field not in available:
+        raise HTTPException(status_code=400, detail="Unsupported language pair.")
+
+    result: list[dict | None] = []
+    for german, other in pairs:
+        matches = []
+        for note in infos:
+            fields = note.get("fields", {})
+            field_values = {
+                name.casefold(): (value.get("value", "") if isinstance(value, dict) else str(value))
+                for name, value in fields.items()
+            }
+            existing_german = normalize(field_values.get("german", ""))
+            existing_other = normalize(field_values.get(other_field, ""))
+            # For foreign note types, compare the exact pair in any fields, but only
+            # when both strings are present. This is conservative, not semantic.
+            exact_pair = existing_german == normalize(german) and existing_other == normalize(other)
+            if not exact_pair:
+                values = {normalize(value) for value in field_values.values() if value}
+                exact_pair = normalize(german) in values and normalize(other) in values
+            if exact_pair:
+                matches.append({"note_id": note.get("noteId"), "fields": {k: v for k, v in field_values.items() if k != "wortkartenid"}})
+        result.append(matches[0] if len(matches) == 1 else ({"ambiguous": True, "matches": matches} if matches else None))
+    return result
+
+
+def entry_payload(row: sqlite3.Row) -> dict:
+    duplicate_info = json.loads(row["duplicate_note_fields"])
+    return {
+        "id": row["id"],
+        "german": row["german"],
+        "other": row["other"],
+        "language_pair": row["language_pair"],
+        "duplicate": bool(row["duplicate"]),
+        "duplicate_note_id": row["duplicate_note_id"],
+        "duplicate_note_fields": duplicate_info,
+        "state": row["state"],
+    }
+
+
+class DeckCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class ConfirmInput(BaseModel):
+    entry_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+class EntryEdit(BaseModel):
+    german: str = Field(min_length=1, max_length=300)
+    other: str = Field(min_length=1, max_length=300)
+
+
+def find_managed_note(deck_name: str, stable_id: str) -> int | None:
+    query = f'deck:"{deck_name.replace(chr(34), chr(92) + chr(34))}" WortkartenID:"{stable_id}"'
+    note_ids = anki_request("findNotes", {"query": query})
+    if not isinstance(note_ids, list):
+        raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid note search result.")
+    if not note_ids:
+        return None
+    infos = anki_request("notesInfo", {"notes": note_ids})
+    if not isinstance(infos, list):
+        raise HTTPException(status_code=502, detail="AnkiConnect returned invalid note details.")
+    matches = []
+    for note in infos:
+        field = note.get("fields", {}).get("WortkartenID", {})
+        value = field.get("value", "") if isinstance(field, dict) else str(field)
+        if value == stable_id:
+            matches.append(int(note["noteId"]))
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail="Multiple Anki notes have this bridge ID. Resolve the duplicate in Anki before retrying.")
+    return matches[0] if matches else None
+
+
+@app.get("/api/status")
+def status() -> dict:
+    anki_status = "unavailable"
+    anki_error = None
+    anki_version = None
+    decks = []
+    try:
+        anki_version = anki_request("version")
+        decks = anki_request("deckNamesAndIds") or []
+        anki_status = "connected"
+    except HTTPException as exc:
+        anki_error = exc.detail
+    return {
+        "status": "ok",
+        "anki": anki_status,
+        "anki_error": anki_error,
+        "anki_version": anki_version,
+        "extraction_configured": bool(EXTRACTION_URL),
+        "extraction_service": EXTRACTION_LABEL,
+        "bridge_hosts": private_addresses(),
+        "bridge_port": int(os.getenv("PORT", "8000")),
+        "lan_unauthenticated": BRIDGE_BIND in {"0.0.0.0", "::"},
+    }
+
+
+@app.get("/api/decks")
+def list_decks() -> list[dict]:
+    result = anki_request("deckNamesAndIds")
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid deck list.")
+    return [{"id": int(deck_id), "name": name} for name, deck_id in result.items()]
+
+
+@app.post("/api/decks")
+def create_deck(payload: DeckCreate) -> dict:
+    name = re.sub(r"\s+", " ", payload.name).strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Deck name cannot be blank.")
+    deck_id = anki_request("createDeck", {"deck": name})
+    return {"id": deck_id, "name": name}
+
+
+@app.post("/api/scans")
+async def create_scan(
+    deck_name: str = Form(...),
+    language_pair: Literal["en-de", "fr-de"] = Form(...),
+    consent: bool = Form(...),
+    image: UploadFile = File(...),
+) -> dict:
+    if not consent:
+        raise HTTPException(status_code=400, detail="Consent is required before sending a page image to the hosted extraction service.")
+    if image.content_type not in {"image/jpeg", "image/png", "image/webp"}:
+        raise HTTPException(status_code=415, detail="Choose a JPG, PNG, or WebP photo.")
+    image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
+    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
+    deck_result = anki_request("deckNamesAndIds")
+    if not isinstance(deck_result, dict) or deck_name not in deck_result:
+        raise HTTPException(status_code=404, detail="That deck is not available in Anki. Refresh the deck list.")
+    tsv = extract_tsv(image_bytes, image.filename or "workbook-page.jpg", image.content_type, language_pair)
+    pairs = parse_tsv(tsv, language_pair)
+    if not pairs:
+        raise HTTPException(status_code=422, detail="No vocabulary pairs were found. Try a clearer photo or another page.")
+    duplicates = find_duplicates(deck_name, language_pair, pairs)
+    batch_id = str(uuid.uuid4())
+    created_at = now()
+    with connection() as db:
+        db.execute(
+            "INSERT INTO bridge_batches (id, deck_name, language_pair, status, consent_at, created_at) VALUES (?, ?, ?, 'preview', ?, ?)",
+            (batch_id, deck_name, language_pair, created_at, created_at),
+        )
+        for (german, other), duplicate in zip(pairs, duplicates):
+            ambiguous = isinstance(duplicate, dict) and duplicate.get("ambiguous")
+            duplicate_obj = duplicate if isinstance(duplicate, dict) else {}
+            db.execute(
+                """INSERT INTO bridge_entries
+                   (id, batch_id, german, other, language_pair, duplicate, duplicate_note_id, duplicate_note_fields, state, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                (
+                    str(uuid.uuid4()), batch_id, german, other, language_pair,
+                    int(bool(duplicate)), None if ambiguous or duplicate is None else duplicate.get("note_id"),
+                    json.dumps(duplicate_obj.get("fields", {"ambiguous_matches": duplicate_obj.get("matches", [])})), created_at,
+                ),
+            )
+        entries = [entry_payload(row) for row in db.execute("SELECT * FROM bridge_entries WHERE batch_id = ? ORDER BY rowid", (batch_id,))]
+    # Image bytes become unreachable after return; never store or log them.
+    return {"id": batch_id, "deck_name": deck_name, "language_pair": language_pair, "entries": entries}
+
+
+@app.post("/api/batches/{batch_id}/confirm")
+def confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
+    with connection() as db:
+        batch = db.execute("SELECT * FROM bridge_batches WHERE id = ?", (batch_id,)).fetchone()
+        if not batch:
+            raise HTTPException(status_code=404, detail="Preview batch not found.")
+        selected_ids = list(dict.fromkeys(payload.entry_ids))
+        placeholders = ",".join("?" for _ in selected_ids)
+        selected = db.execute(
+            f"SELECT * FROM bridge_entries WHERE batch_id = ? AND id IN ({placeholders}) ORDER BY rowid",
+            [batch_id, *selected_ids],
+        ).fetchall()
+        if len(selected) != len(selected_ids):
+            raise HTTPException(status_code=400, detail="One or more selected cards do not belong to this preview.")
+        deck_result = anki_request("deckNamesAndIds")
+        if not isinstance(deck_result, dict) or batch["deck_name"] not in deck_result:
+            raise HTTPException(status_code=404, detail="The selected deck is no longer available in Anki.")
+        ensure_note_model()
+        note_inputs = []
+        stable_ids = {}
+        already_added = {}
+        to_add = []
+        # First reconcile stable IDs. This handles a lost addNotes response safely
+        # and avoids treating our own earlier successful add as a foreign duplicate.
+        for row in selected:
+            existing_id = find_managed_note(batch["deck_name"], row["id"])
+            if existing_id is not None:
+                already_added[row["id"]] = existing_id
+            elif row["duplicate"]:
+                raise HTTPException(status_code=409, detail="Duplicate cards are skipped. Refresh the preview and remove the duplicate before adding.")
+            else:
+                to_add.append(row)
+        # Close the preview/confirm race for all genuinely new notes.
+        if to_add:
+            duplicates = find_duplicates(
+                batch["deck_name"], batch["language_pair"],
+                [(row["german"], row["other"]) for row in to_add],
+            )
+            if any(duplicates):
+                raise HTTPException(status_code=409, detail="A selected word pair now exists in Anki. Refresh and review the duplicate preview.")
+        other_field = LANGUAGE_COLUMNS[batch["language_pair"]]
+        for row in to_add:
+            stable_id = row["id"]
+            stable_ids[stable_id] = stable_id
+            fields = {"German": html.escape(row["german"]), "English": "", "French": "", "LanguagePair": other_field, "WortkartenID": stable_id}
+            fields[other_field] = html.escape(row["other"])
+            note_inputs.append(
+                {
+                    "deckName": batch["deck_name"],
+                    "modelName": MODEL_NAME,
+                    "fields": fields,
+                    "tags": ["wortkarten", batch["language_pair"]],
+                    "options": {"allowDuplicate": False},
+                }
+            )
+        # Persist intent before addNotes. If the response is lost, stable IDs are
+        # queried from Anki before any retry so a note is not created twice.
+        db.execute("UPDATE bridge_batches SET status = 'adding' WHERE id = ?", (batch_id,))
+        for row in to_add:
+            db.execute("UPDATE bridge_entries SET state = 'adding' WHERE id = ?", (row["id"],))
+        # commit the state before crossing the Anki side-effect boundary
+        for entry_id, note_id in already_added.items():
+            db.execute("UPDATE bridge_entries SET state = 'added', anki_note_id = ? WHERE id = ?", (note_id, entry_id))
+            db.execute(
+                "INSERT OR REPLACE INTO anki_note_mappings (entry_id, note_id, deck_name, stable_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (entry_id, note_id, batch["deck_name"], entry_id, now()),
+            )
+        db.commit()
+
+    results = []
+    if note_inputs:
+        try:
+            results = anki_request("addNotes", {"notes": note_inputs})
+        except HTTPException:
+            # Mark as uncertain. A retry reconciles stable IDs before another add.
+            with connection() as db:
+                db.execute("UPDATE bridge_batches SET status = 'uncertain' WHERE id = ?", (batch_id,))
+            raise
+        if not isinstance(results, list) or len(results) != len(to_add):
+            raise HTTPException(status_code=502, detail="AnkiConnect returned an unexpected result for adding cards.")
+
+    with connection() as db:
+        output_by_id = {row["id"]: {"id": row["id"], "status": "added", "note_id": note_id} for row, note_id in ((row, note_id) for row in selected for note_id in [already_added.get(row["id"])]) if note_id is not None}
+        for row, result in zip(to_add, results):
+            if result is None:
+                db.execute("UPDATE bridge_entries SET state = 'failed' WHERE id = ?", (row["id"],))
+                output_by_id[row["id"]] = {"id": row["id"], "status": "duplicate_or_failed", "note_id": None}
+                continue
+            note_id = int(result)
+            db.execute("UPDATE bridge_entries SET state = 'added', anki_note_id = ? WHERE id = ?", (note_id, row["id"]))
+            db.execute(
+                "INSERT OR REPLACE INTO anki_note_mappings (entry_id, note_id, deck_name, stable_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (row["id"], note_id, batch["deck_name"], stable_ids[row["id"]], now()),
+            )
+            output_by_id[row["id"]] = {"id": row["id"], "status": "added", "note_id": note_id}
+        db.execute("UPDATE bridge_batches SET status = 'completed' WHERE id = ?", (batch_id,))
+    return {"batch_id": batch_id, "results": list(output_by_id.values())}
+
+
+@app.put("/api/batches/{batch_id}/entries/{entry_id}")
+def edit_preview_entry(batch_id: str, entry_id: str, payload: EntryEdit) -> dict:
+    with connection() as db:
+        result = db.execute(
+            "UPDATE bridge_entries SET german = ?, other = ? WHERE id = ? AND batch_id = ? AND state = 'pending'",
+            (payload.german.strip(), payload.other.strip(), entry_id, batch_id),
+        )
+        if not result.rowcount:
+            raise HTTPException(status_code=404, detail="Editable preview card not found.")
+        row = db.execute("SELECT * FROM bridge_entries WHERE id = ?", (entry_id,)).fetchone()
+        return entry_payload(row)
+
+
+@app.get("/api/batches/{batch_id}")
+def get_batch(batch_id: str) -> dict:
+    with connection() as db:
+        batch = db.execute("SELECT * FROM bridge_batches WHERE id = ?", (batch_id,)).fetchone()
+        if not batch:
+            raise HTTPException(status_code=404, detail="Preview batch not found.")
+        rows = db.execute("SELECT * FROM bridge_entries WHERE batch_id = ? ORDER BY rowid", (batch_id,)).fetchall()
+    return {"id": batch_id, "status": batch["status"], "deck_name": batch["deck_name"], "language_pair": batch["language_pair"], "entries": [entry_payload(row) for row in rows]}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host=BRIDGE_BIND, port=int(os.getenv("PORT", "8000")), access_log=False)
