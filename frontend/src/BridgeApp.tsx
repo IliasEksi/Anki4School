@@ -1,0 +1,229 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp, Cloud, FileImage, Languages, LoaderCircle, Plus, RefreshCw, ScanLine, ShieldCheck, Sparkles, Upload, Wifi, X } from 'lucide-react';
+
+type Deck = { id: number; name: string };
+type Entry = {
+  id: string;
+  german: string;
+  other: string;
+  language_pair: 'en-de' | 'fr-de';
+  duplicate: boolean;
+  duplicate_note_id: number | null;
+  duplicate_note_fields: Record<string, string>;
+  state: 'pending' | 'adding' | 'added' | 'failed' | 'duplicate_or_failed';
+};
+type Batch = { id: string; deck_name: string; language_pair: 'en-de' | 'fr-de'; entries: Entry[] };
+type Status = { anki: 'connected' | 'unavailable'; anki_error: string | null; anki_version: number | null; extraction_configured: boolean; extraction_service: string; bridge_hosts: string[]; bridge_port: number; lan_unauthenticated: boolean };
+
+const API = (window as Window & { WORTKARTEN_API_URL?: string }).WORTKARTEN_API_URL || (window.location.port === '5173' ? `http://${window.location.hostname}:8000` : window.location.origin);
+const pairName = (pair: string) => pair === 'fr-de' ? 'French' : 'English';
+
+function message(error: unknown) {
+  return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
+}
+
+export default function BridgeApp() {
+  const [decks, setDecks] = useState<Deck[]>([]);
+  const [deckName, setDeckName] = useState('');
+  const [languagePair, setLanguagePair] = useState<'en-de' | 'fr-de'>('en-de');
+  const [file, setFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [batch, setBatch] = useState<Batch | null>(null);
+  const [includeIds, setIncludeIds] = useState<string[]>([]);
+  const [status, setStatus] = useState<Status | null>(null);
+  const [consent, setConsent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [newDeck, setNewDeck] = useState('');
+  const [createDeckMode, setCreateDeckMode] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+  const selectedCount = includeIds.length;
+  const duplicateCount = useMemo(() => batch?.entries.filter((entry) => entry.duplicate).length || 0, [batch]);
+
+  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    if (!file) { setPreviewUrl(''); return; }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  async function request(path: string, init: RequestInit = {}) {
+    const headers = new Headers(init.headers);
+    let response: Response;
+    try { response = await fetch(`${API}${path}`, { ...init, headers }); }
+    catch { throw new Error(`Can't reach the PC bridge at ${API}. Check that the PC and phone are on the same network and the bridge is running.`); }
+    if (!response.ok) {
+      let detail = `Request failed (${response.status})`;
+      try { detail = (await response.json()).detail || detail; } catch { /* keep status fallback */ }
+      throw new Error(detail);
+    }
+    return response;
+  }
+
+  async function refresh() {
+    setError('');
+    const statusTask = request('/api/status');
+    const decksTask = request('/api/decks');
+    const [statusResult, decksResult] = await Promise.allSettled([statusTask, decksTask]);
+    let fetchedStatus: Status | null = null;
+    if (statusResult.status === 'fulfilled') {
+      fetchedStatus = await statusResult.value.json();
+      setStatus(fetchedStatus);
+    }
+    else { setError(message(statusResult.reason)); setStatus(null); }
+    if (decksResult.status === 'fulfilled') {
+      const nextDecks: Deck[] = await decksResult.value.json();
+      setDecks(nextDecks);
+      const saved = localStorage.getItem('wortkarten-deck-name');
+      setDeckName(nextDecks.some((deck) => deck.name === saved) ? saved! : nextDecks[0]?.name || '');
+    } else if (statusResult.status === 'fulfilled') {
+      if (fetchedStatus?.anki === 'connected') setError(message(decksResult.reason));
+      setDecks([]);
+    }
+  }
+
+  function chooseFile(value?: File) {
+    setError(''); setNotice(''); setBatch(null); setIncludeIds([]); setFile(value || null); setConsent(false); setConfirming(false);
+    if (value && !['image/jpeg', 'image/png', 'image/webp'].includes(value.type)) {
+      setFile(null); setError('Choose a JPG, PNG or WebP image.');
+    }
+  }
+
+  async function createDeck() {
+    if (!newDeck.trim()) return;
+    setBusy(true); setError('');
+    try {
+      const response = await request('/api/decks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newDeck.trim() }) });
+      const deck: Deck = await response.json();
+      setDecks((current) => [...current, deck].sort((a, b) => a.name.localeCompare(b.name)));
+      setDeckName(deck.name); localStorage.setItem('wortkarten-deck-name', deck.name); setCreateDeckMode(false); setNewDeck('');
+      setNotice(`Created “${deck.name}” in Anki.`);
+    } catch (caught) { setError(message(caught)); }
+    finally { setBusy(false); }
+  }
+
+  async function scanPage() {
+    if (!file || !deckName || !consent) return;
+    setBusy(true); setError(''); setNotice(''); setBatch(null); setIncludeIds([]);
+    const form = new FormData();
+    form.append('image', file); form.append('deck_name', deckName); form.append('language_pair', languagePair); form.append('consent', 'true');
+    try {
+      const response = await request('/api/scans', { method: 'POST', body: form });
+      const found: Batch = await response.json();
+      setBatch(found);
+      const candidates = found.entries.filter((entry) => !entry.duplicate).map((entry) => entry.id);
+      setIncludeIds(candidates);
+      const foundDuplicates = found.entries.filter((entry) => entry.duplicate).length;
+      setNotice(`${found.entries.length} pair${found.entries.length === 1 ? '' : 's'} ready to review${foundDuplicates ? `; ${foundDuplicates} already appear to exist in this deck` : ''}.`);
+      setFile(null); setConsent(false);
+      requestAnimationFrame(() => document.getElementById('preview')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    } catch (caught) { setError(message(caught)); }
+    finally { setBusy(false); }
+  }
+
+  function updateEntry(id: string, field: 'german' | 'other', value: string) {
+    setBatch((current) => current ? { ...current, entries: current.entries.map((entry) => entry.id === id ? { ...entry, [field]: value } : entry) } : current);
+  }
+
+  async function saveEdit(entry: Entry) {
+    try {
+      const response = await request(`/api/batches/${batch?.id}/entries/${entry.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ german: entry.german, other: entry.other }) });
+      const saved: Entry = await response.json();
+      setBatch((current) => current ? { ...current, entries: current.entries.map((row) => row.id === saved.id ? saved : row) } : current);
+    } catch (caught) { setError(message(caught)); }
+  }
+
+  function toggleEntry(entry: Entry) {
+    if (entry.duplicate || entry.state !== 'pending') return;
+    setIncludeIds((current) => current.includes(entry.id) ? current.filter((id) => id !== entry.id) : [...current, entry.id]);
+  }
+
+  async function confirmAdd() {
+    if (!batch || !includeIds.length) return;
+    setAdding(true); setError(''); setNotice('');
+    try {
+      const response = await request(`/api/batches/${batch.id}/confirm`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entry_ids: includeIds }) });
+      const result = await response.json();
+      const added = result.results.filter((row: { status: string }) => row.status === 'added').length;
+      const reconciled = result.results.filter((row: { status: string }) => row.status === 'already_added').length;
+      const rejected = result.results.filter((row: { status: string }) => row.status === 'duplicate_or_failed').length;
+      setBatch((current) => current ? {
+        ...current,
+        entries: current.entries.map((entry) => {
+          const outcome = result.results.find((row: { id: string; status: string }) => row.id === entry.id);
+          if (outcome?.status === 'added' || outcome?.status === 'already_added') return { ...entry, state: 'added' };
+          if (outcome?.status === 'duplicate_or_failed') return { ...entry, state: 'failed' };
+          return entry;
+        }),
+      } : current);
+      setNotice(`${added} new note${added === 1 ? '' : 's'} added to “${batch.deck_name}”${reconciled ? `; ${reconciled} earlier addition${reconciled === 1 ? '' : 's'} confirmed` : ''}${rejected ? `; ${rejected} rejected by Anki duplicate prevention` : ''}. Anki will schedule the new cards normally.`);
+      setConfirming(false); setIncludeIds([]); await refresh();
+    } catch (caught) { setError(message(caught)); }
+    finally { setAdding(false); }
+  }
+
+  const canScan = Boolean(file && deckName && consent && status?.extraction_configured && status.anki === 'connected');
+
+  return <div className="bridge-page">
+    <header className="bridge-topbar">
+      <a className="bridge-brand" href="#top"><span className="bridge-logo"><BookOpen size={18}/></span> wortkarten<span className="bridge-accent">.</span></a>
+      <div className="bridge-header-actions">
+        <span className={`connection-pill ${status?.anki === 'connected' ? 'is-connected' : 'is-disconnected'}`}><span className="connection-dot"/>{status?.anki === 'connected' ? 'Anki connected' : 'Anki offline'}</span>
+        <button className="header-icon" title="Refresh connection and decks" onClick={() => void refresh()}><RefreshCw size={16}/></button>
+      </div>
+    </header>
+
+    <main id="top" className="bridge-main">
+      {status?.lan_unauthenticated && <div className="bridge-message message-warning"><CircleAlert size={16}/><span><b>Trusted network only:</b> this bridge has no sign-in. Any device that can reach this PC can request cards be added to Anki. Do not use public Wi-Fi or expose this port to the internet.</span></div>}
+      <section className="bridge-intro">
+        <div className="bridge-eyebrow"><span/> WORKBOOK TO ANKI, IN ONE FLOW</div>
+        <h1>Page in.<br/><em>Practice on.</em></h1>
+        <p>Snap a vocabulary page. Check the cards. Add them straight to your Anki deck.</p>
+        <div className="flow-steps"><span className="flow-active"><b>01</b> Scan</span><i/><span><b>02</b> Preview</span><i/><span><b>03</b> Add</span></div>
+        <div className="bridge-info"><span><Wifi size={16}/></span><div><b>Phone + PC on one network</b><small>{status?.bridge_hosts?.length ? `Open ${status.bridge_hosts.map((host) => `http://${host}:${status.bridge_port}`).join(' or ')} on your phone.` : 'Phone hotspot or home Wi-Fi both work. Open the network URL printed in the PC terminal.'}</small></div></div>
+      </section>
+
+      <section className="scan-card">
+        <div className="scan-card-head"><div><small>NEW BATCH</small><h2>Scan a page</h2></div><span className="batch-badge"><Sparkles size={14}/> MULTIMODAL</span></div>
+        <label className="input-label" htmlFor="pair-select">Vocabulary languages</label>
+        <div className="select-control"><Languages size={16}/><select id="pair-select" value={languagePair} onChange={(event) => setLanguagePair(event.target.value as 'en-de' | 'fr-de')} disabled={busy || Boolean(batch)}><option value="en-de">English ↔ German</option><option value="fr-de">French ↔ German</option></select><ChevronDown size={15}/></div>
+        {status?.anki !== 'connected' && <div className="inline-warning"><CircleAlert size={15}/><span>{status?.anki_error || 'Connect to the PC bridge to check Anki. Ensure Anki Desktop and AnkiConnect are running on the PC.'}</span></div>}
+        {status && !status.extraction_configured && <div className="inline-warning"><CircleAlert size={15}/><span>Hosted image-to-TSV service is not configured on this PC bridge.</span></div>}
+        <div className={`photo-drop ${previewUrl ? 'photo-selected' : ''}`} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); chooseFile(event.dataTransfer.files[0]); }}>
+          {previewUrl ? <><img src={previewUrl} alt="Workbook page preview"/><div className="photo-caption"><FileImage size={14}/><span>{file?.name}</span><button onClick={() => chooseFile()} aria-label="Remove selected image"><X size={15}/></button></div></> : <><input ref={input} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => chooseFile(event.target.files?.[0])}/><button className="photo-upload-icon" onClick={() => input.current?.click()} aria-label="Take or choose a photo"><Upload size={20}/></button><b>Take a photo or choose a page</b><span>JPG, PNG or WebP · up to 12 MB</span><button className="browse-photo" onClick={() => input.current?.click()}>Choose image <ArrowRight size={14}/></button></>}
+        </div>
+        <label className="input-label deck-label" htmlFor="deck-select">Add new cards to</label>
+        {createDeckMode ? <div className="new-deck-row"><input value={newDeck} onChange={(event) => setNewDeck(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void createDeck(); }} placeholder="New Anki deck name" maxLength={100}/><button onClick={() => void createDeck()} disabled={busy || !newDeck.trim()}><Check size={15}/> Create</button><button className="cancel-icon" aria-label="Cancel deck creation" onClick={() => setCreateDeckMode(false)}><X size={16}/></button></div> : <div className="deck-select-row"><div className="select-control"><BookOpen size={16}/><select id="deck-select" value={deckName} onChange={(event) => { setDeckName(event.target.value); localStorage.setItem('wortkarten-deck-name', event.target.value); }} disabled={!decks.length || Boolean(batch)}><option value="">{decks.length ? 'Choose a deck' : 'No Anki decks found'}</option>{decks.map((deck) => <option key={deck.id} value={deck.name}>{deck.name}</option>)}</select><ChevronDown size={15}/></div><button className="create-deck-button" onClick={() => setCreateDeckMode(true)} disabled={Boolean(batch)}><Plus size={15}/> New deck</button></div>}
+        <label className="consent-box"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={!file || busy}/><span><b>Send this page to {status?.extraction_service || 'the hosted model'} for extraction.</b><small>The image is sent to the configured cloud service for one image-to-TSV request. It is not saved by this bridge. Review your service's retention and cost terms.</small></span></label>
+        <button className="scan-button" onClick={() => void scanPage()} disabled={!canScan || busy}>{busy ? <><LoaderCircle size={17} className="spin"/> Sending page…</> : <><ScanLine size={17}/> Extract and check duplicates <ArrowRight size={16}/></>}</button>
+        <div className="scan-card-footer"><span><ShieldCheck size={14}/> Image kept in bridge memory</span><span><Cloud size={14}/> Hosted processing with consent</span></div>
+      </section>
+
+      {(error || notice) && <div className={`bridge-message ${error ? 'message-error' : 'message-success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice(''); }} aria-label="Dismiss"><X size={15}/></button></div>}
+
+      {batch && <section id="preview" className="preview-section">
+        <div className="preview-header"><div><small>STEP 02 · REVIEW BEFORE ADDING</small><h2>Preview the cards</h2><p>Target deck: <b>{batch.deck_name}</b> · approve the words before anything is sent to Anki.</p></div><div className="preview-total"><b>{selectedCount}</b><span>new notes</span></div></div>
+        {duplicateCount > 0 && <div className="duplicate-banner"><CircleAlert size={17}/><span><b>{duplicateCount} possible duplicate{duplicateCount === 1 ? '' : 's'} found in this deck.</b> They are unchecked and will not be added.</span></div>}
+        <div className="card-list">
+          <div className="card-list-head"><span>WORD PAIR</span><span>CARDS CREATED</span><span>ADD</span></div>
+          {batch.entries.map((entry) => <article className={`preview-row ${entry.duplicate ? 'is-duplicate' : ''}`} key={entry.id}>
+            <div className="preview-pair"><input value={entry.german} onChange={(event) => updateEntry(entry.id, 'german', event.target.value)} onBlur={() => void saveEdit(entry)} aria-label="Edit German term"/><span className="pair-separator">↔</span><input value={entry.other} onChange={(event) => updateEntry(entry.id, 'other', event.target.value)} onBlur={() => void saveEdit(entry)} aria-label={`Edit ${pairName(batch.language_pair)} term`}/>{entry.duplicate && <span className="duplicate-tag"><CircleAlert size={12}/> Already in deck</span>}</div>
+            <div className="card-directions"><span>DE → {pairName(batch.language_pair).slice(0, 2).toUpperCase()}</span><span>{pairName(batch.language_pair).slice(0, 2).toUpperCase()} → DE</span></div>
+            <label className="include-switch" title={entry.duplicate ? 'Duplicate is skipped by default' : 'Include this vocabulary note'}><input type="checkbox" checked={includeIds.includes(entry.id)} disabled={entry.duplicate || entry.state !== 'pending'} onChange={() => toggleEntry(entry)}/><span className="switch-track"/></label>
+            {entry.duplicate && <small className="duplicate-details">Existing note #{entry.duplicate_note_id ?? 'multiple'} will not be modified.</small>}
+          </article>)}
+          {!batch.entries.length && <div className="no-entries">No vocabulary rows were returned. Try scanning a clearer page.</div>}
+        </div>
+        <div className="preview-actions"><span><ShieldCheck size={14}/> Existing notes are never edited; Anki schedules only the new cards.</span><button className="add-button" disabled={!selectedCount || adding} onClick={() => setConfirming(true)}><Check size={16}/> Add {selectedCount} note{selectedCount === 1 ? '' : 's'} to Anki <ArrowRight size={15}/></button></div>
+        {confirming && <div className="confirm-panel"><div><b>Ready to add {selectedCount} new note{selectedCount === 1 ? '' : 's'}?</b><span>Each note creates two cards in “{batch.deck_name}”. Existing notes and their review schedules will not be changed.</span></div><button className="confirm-add" onClick={() => void confirmAdd()} disabled={adding}>{adding ? <><LoaderCircle size={15} className="spin"/> Adding…</> : 'Confirm and add'}</button><button className="cancel-confirm" onClick={() => setConfirming(false)} disabled={adding}>Cancel</button></div>}
+      </section>}
+
+      <aside className="bridge-prerequisite"><CircleHelp size={16}/><span><b>First time?</b> The PC needs Anki Desktop with AnkiConnect installed and running. The bridge sends API calls to Anki on the same PC; the phone never connects to Anki directly. Keep the bridge on a trusted private network; LAN API calls are not authenticated.</span></aside>
+    </main>
+    <footer className="bridge-footer"><span>wortkarten<span className="bridge-accent">.</span></span><span>{pairName(languagePair)} ↔ German · Anki local bridge</span></footer>
+  </div>;
+}

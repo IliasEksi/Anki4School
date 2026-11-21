@@ -1,0 +1,188 @@
+import os
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.sqlite3")
+    monkeypatch.setattr(main, "EXTRACTION_URL", "https://extract.example/v1/page")
+    with TestClient(main.app) as test_client:
+        yield test_client
+
+
+def test_cloud_preview_skips_duplicates_then_adds_new_notes_once(client, monkeypatch):
+    notes = {
+        11: {
+            "noteId": 11,
+            "fields": {
+                "German": {"value": "das Haus"},
+                "English": {"value": "the house"},
+                "French": {"value": ""},
+                "WortkartenID": {"value": ""},
+            },
+        }
+    }
+    add_calls = []
+    extraction_calls = []
+
+    def fake_extract(image, filename, content_type, language_pair):
+        extraction_calls.append((image, filename, content_type, language_pair))
+        return "German\tEnglish\ndas Haus\tthe house\nder Baum\tthe tree\n"
+
+    def fake_anki(action, params=None):
+        params = params or {}
+        if action == "version":
+            return 6
+        if action == "deckNamesAndIds":
+            return {"Study::English": 123}
+        if action == "findNotes":
+            query = params["query"]
+            if 'WortkartenID:"' in query:
+                stable_id = query.rsplit('WortkartenID:"', 1)[1].split('"', 1)[0]
+                return [note_id for note_id, note in notes.items() if note["fields"]["WortkartenID"]["value"] == stable_id]
+            if query.startswith('deck:"Study::English"'):
+                return [11]
+            return []
+        if action == "notesInfo":
+            return [notes[note_id] for note_id in params["notes"] if note_id in notes]
+        if action == "modelNames":
+            return []
+        if action == "createModel":
+            return None
+        if action == "addNotes":
+            add_calls.append(params["notes"])
+            added_ids = []
+            for offset, note in enumerate(params["notes"], start=70):
+                note_id = offset
+                notes[note_id] = {"noteId": note_id, "fields": {name: {"value": value} for name, value in note["fields"].items()}}
+                added_ids.append(note_id)
+            return added_ids
+        raise AssertionError(f"Unexpected AnkiConnect action: {action}")
+
+    monkeypatch.setattr(main, "extract_tsv", fake_extract)
+    monkeypatch.setattr(main, "anki_request", fake_anki)
+
+    response = client.post(
+        "/api/scans",
+        data={"deck_name": "Study::English", "language_pair": "en-de", "consent": "true"},
+        files={"image": ("page.png", b"ephemeral image bytes", "image/png")},
+    )
+    assert response.status_code == 200
+    preview = response.json()
+    assert extraction_calls == [(b"ephemeral image bytes", "page.png", "image/png", "en-de")]
+    assert [entry["duplicate"] for entry in preview["entries"]] == [True, False]
+    assert preview["entries"][0]["duplicate_note_id"] == 11
+
+    result = client.post(
+        f"/api/batches/{preview['id']}/confirm",
+        json={"entry_ids": [entry["id"] for entry in preview["entries"]]},
+    )
+    assert result.status_code == 409
+    assert add_calls == []
+
+    new_entry_id = preview["entries"][1]["id"]
+    result = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": [new_entry_id]})
+    assert result.status_code == 200
+    assert result.json()["results"] == [{"id": new_entry_id, "status": "added", "note_id": 70}]
+    assert len(add_calls) == 1
+    assert add_calls[0][0]["deckName"] == "Study::English"
+    assert add_calls[0][0]["fields"]["German"] == "der Baum"
+    assert add_calls[0][0]["fields"]["English"] == "the tree"
+    assert add_calls[0][0]["fields"]["WortkartenID"] == new_entry_id
+
+    # Replaying a successful confirmation returns its saved result, not another add.
+    repeated = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": [new_entry_id]})
+    assert repeated.status_code == 200
+    assert len(add_calls) == 1
+
+
+def test_scan_requires_explicit_cloud_consent(client, monkeypatch):
+    def should_not_call(*_args, **_kwargs):
+        raise AssertionError("Extraction was invoked without consent")
+
+    monkeypatch.setattr(main, "extract_tsv", should_not_call)
+    monkeypatch.setattr(main, "anki_request", lambda action, params=None: {"Default": 1} if action == "deckNamesAndIds" else 6)
+    response = client.post(
+        "/api/scans",
+        data={"deck_name": "Default", "language_pair": "fr-de", "consent": "false"},
+        files={"image": ("page.jpg", b"image", "image/jpeg")},
+    )
+    assert response.status_code == 400
+    assert "Consent is required" in response.json()["detail"]
+
+
+def test_tsv_requires_correct_language_columns(client):
+    assert main.parse_tsv("German\tFrench\nder Kater\tle chat", "fr-de") == [("der Kater", "le chat")]
+    with pytest.raises(Exception):
+        main.parse_tsv("German\tFrench\nder Kater", "en-de")
+    with pytest.raises(Exception):
+        main.parse_tsv("German\tEnglish\nder Kater\t", "en-de")
+
+
+def test_bridge_serves_embedded_phone_frontend(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "Wortkarten" in response.text
+    assert "/assets/" in response.text
+
+
+def test_adjacent_env_is_the_config_source_not_per_user_config(tmp_path, monkeypatch):
+    adjacent_env = tmp_path / ".env"
+    adjacent_env.write_text("EXTRACTION_API_URL=https://extract.example/from-adjacent-env\n", encoding="utf-8")
+    monkeypatch.setattr(main, "DISTRIBUTION_DIR", tmp_path)
+    monkeypatch.setattr(main, "EXTRACTION_URL", "")
+    assert main.load_dotenv(adjacent_env, override=True)
+    assert os.environ["EXTRACTION_API_URL"] == "https://extract.example/from-adjacent-env"
+
+
+def test_uncertain_add_reconciles_stable_note_without_readding(client, monkeypatch):
+    saved_note = None
+    add_count = 0
+
+    def fake_extract(*_args):
+        return "German\tEnglish\nder Hund\tthe dog\n"
+
+    def fake_anki(action, params=None):
+        nonlocal saved_note, add_count
+        params = params or {}
+        if action == "deckNamesAndIds":
+            return {"Default": 1}
+        if action == "modelNames":
+            return [main.MODEL_NAME]
+        if action == "modelFieldNames":
+            return main.MODEL_FIELDS
+        if action == "findNotes":
+            query = params["query"]
+            if 'WortkartenID:"' in query and saved_note:
+                stable_id = query.rsplit('WortkartenID:"', 1)[1].split('"', 1)[0]
+                return [55] if saved_note["fields"]["WortkartenID"]["value"] == stable_id else []
+            return []
+        if action == "notesInfo":
+            return [saved_note] if saved_note else []
+        if action == "addNotes":
+            add_count += 1
+            note = params["notes"][0]
+            saved_note = {"noteId": 55, "fields": {name: {"value": value} for name, value in note["fields"].items()}}
+            raise main.HTTPException(status_code=503, detail="simulated lost response")
+        raise AssertionError(action)
+
+    monkeypatch.setattr(main, "extract_tsv", fake_extract)
+    monkeypatch.setattr(main, "anki_request", fake_anki)
+    preview = client.post(
+        "/api/scans",
+        data={"deck_name": "Default", "language_pair": "en-de", "consent": "true"},
+        files={"image": ("page.jpg", b"image", "image/jpeg")},
+    ).json()
+    entry_id = preview["entries"][0]["id"]
+
+    first = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": [entry_id]})
+    assert first.status_code == 503
+    retry = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": [entry_id]})
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["results"] == [{"id": entry_id, "status": "added", "note_id": 55}]
+    assert add_count == 1
