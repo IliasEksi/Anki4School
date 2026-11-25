@@ -3,11 +3,11 @@
 # Safe to re-run: every step checks whether the resource already exists.
 # Run in Cloud Shell (or locally with `gcloud auth login` done) against a project you own:
 #   PROJECT_ID=<gcp-project-id> ./setup-gcp.sh
-# Optional env: REGION (default us-central1), GITHUB_REPO (default IliasEksi/Anki4School)
+# Optional env: REGION (default europe-west3), GITHUB_REPO (default IliasEksi/Anki4School)
 set -euo pipefail
 
 PROJECT_ID="${1:-${PROJECT_ID:-}}"
-REGION="${REGION:-us-central1}"
+REGION="${REGION:-europe-west3}"
 GITHUB_REPO="${GITHUB_REPO:-IliasEksi/Anki4School}"
 AR_REPO="cloud-run-source"
 SECRET_ID="extraction-api-key"
@@ -108,7 +108,6 @@ echo "setup complete for project ${PROJECT_ID}."
 echo "Configure GitHub repo ${GITHUB_REPO} (Settings > Secrets and variables > Actions):"
 echo "  secret   GCP_WORKLOAD_IDENTITY_PROVIDER = ${PROVIDER_RESOURCE}"
 echo "  secret   GCP_SERVICE_ACCOUNT            = ${DEPLOY_SA}"
-echo "  variable GCP_PROJECT_ID                 = ${PROJECT_ID}"
 echo
 echo "The bearer token exists only in Secret Manager secret '${SECRET_ID}'."
 echo "Retrieve it once to put in the bridge .env as EXTRACTION_API_KEY:"
