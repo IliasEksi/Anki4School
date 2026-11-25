@@ -1,0 +1,94 @@
+import pytest
+from fastapi.testclient import TestClient
+
+import service
+
+PNG = ("page.png", b"fake image bytes", "image/png")
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(service, "API_KEY", "test-key")
+    monkeypatch.setattr(service, "ALLOW_UNAUTHENTICATED", False)
+    with TestClient(service.app) as test_client:
+        yield test_client
+
+
+def post_scan(client, data=None, files=None, headers="default"):
+    if headers == "default":
+        headers = {"Authorization": "Bearer test-key"}
+    return client.post(
+        "/extract",
+        data=data if data is not None else {"language_pair": "en-de", "format": "tsv"},
+        files=files if files is not None else {"image": PNG},
+        headers=headers,
+    )
+
+
+def test_healthz_needs_no_auth(client):
+    assert client.get("/healthz").status_code == 200
+
+
+def test_extract_returns_sanitized_tsv(client, monkeypatch):
+    seen = {}
+
+    def fake_provider(image, content_type, language_pair):
+        seen.update(image=image, content_type=content_type, language_pair=language_pair)
+        return "```tsv\nGerman\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n```\n"
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    response = post_scan(client)
+    assert response.status_code == 200
+    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n"}
+    assert seen == {"image": b"fake image bytes", "content_type": "image/png", "language_pair": "en-de"}
+
+
+def test_extract_adds_missing_header_and_normalizes_crlf(client, monkeypatch):
+    monkeypatch.setattr(service, "call_provider", lambda *args: "der Baum\tthe tree\r\nder Hund\tthe dog\r\n")
+    response = post_scan(client, data={"language_pair": "fr-de", "format": "tsv"})
+    assert response.status_code == 200
+    assert response.json() == {"tsv": "German\tFrench\nder Baum\tthe tree\nder Hund\tthe dog\n"}
+
+
+def test_extract_requires_bearer_token(client, monkeypatch):
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
+    assert post_scan(client, headers={}).status_code == 401
+    assert post_scan(client, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert post_scan(client, headers={"Authorization": "Basic dGVzdA=="}).status_code == 401
+
+
+def test_extract_without_configured_key_is_unavailable(client, monkeypatch):
+    monkeypatch.setattr(service, "API_KEY", "")
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
+    assert post_scan(client).status_code == 503
+    monkeypatch.setattr(service, "ALLOW_UNAUTHENTICATED", True)
+    assert post_scan(client, headers={}).status_code == 200
+
+
+def test_extract_rejects_bad_inputs(client, monkeypatch):
+    called = []
+
+    def fake_provider(*args):
+        called.append(args)
+        return "German\tEnglish\nder Baum\tthe tree\n"
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    assert post_scan(client, data={"language_pair": "en-de", "format": "csv"}).status_code == 422
+    assert post_scan(client, data={"language_pair": "de-es", "format": "tsv"}).status_code == 422
+    assert post_scan(client, files={"image": ("page.txt", b"text", "text/plain")}).status_code == 415
+    assert post_scan(client, files={"image": ("big.png", b"x" * (service.MAX_IMAGE_BYTES + 1), "image/png")}).status_code == 413
+    assert called == []
+
+
+def test_extract_maps_provider_failures_to_502(client, monkeypatch):
+    monkeypatch.setattr(service, "call_provider", lambda *args: (_ for _ in ()).throw(RuntimeError("provider down")))
+    assert post_scan(client).status_code == 502
+    monkeypatch.setattr(service, "call_provider", lambda *args: "   \n  ")
+    assert post_scan(client).status_code == 502
+    monkeypatch.setattr(service, "call_provider", lambda *args: "only one column\n")
+    assert post_scan(client).status_code == 502
+
+
+def test_sanitize_tsv_keeps_valid_rows_and_drops_junk():
+    raw = "German\tEnglish\nder Baum\tthe tree\nbad row with three\tcells\there\n\t\nzu lang\t" + "x" * 301 + "\n"
+    assert service.sanitize_tsv(raw, "en-de") == "German\tEnglish\nder Baum\tthe tree\n"

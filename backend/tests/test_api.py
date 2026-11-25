@@ -215,3 +215,30 @@ def test_state_changing_api_rejects_cross_site_browser_requests(client):
 def test_parse_tsv_accepts_case_variant_and_bom_header():
     assert main.parse_tsv("german\tenglish\nder Baum\tthe tree\n", "en-de") == [("der Baum", "the tree")]
     assert main.parse_tsv("\ufeffGerman\tEnglish\nder Baum\tthe tree\n", "en-de") == [("der Baum", "the tree")]
+
+
+def test_extraction_sends_configured_bearer_token(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"tsv": "German\tEnglish\nder Baum\tthe tree\n"}
+
+    def fake_post(url, **kwargs):
+        captured.clear()
+        captured["url"] = url
+        captured.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setattr(main.httpx, "post", fake_post)
+    monkeypatch.setattr(main, "EXTRACTION_URL", "https://extract.example/v1")
+    monkeypatch.setattr(main, "EXTRACTION_API_KEY", "secret-token")
+    tsv = main.extract_tsv(b"image bytes", "page.png", "image/png", "en-de")
+    assert tsv == "German\tEnglish\nder Baum\tthe tree\n"
+    assert captured["headers"] == {"Authorization": "Bearer secret-token"}
+    monkeypatch.setattr(main, "EXTRACTION_API_KEY", "")
+    main.extract_tsv(b"image bytes", "page.png", "image/png", "en-de")
+    assert captured["headers"] is None

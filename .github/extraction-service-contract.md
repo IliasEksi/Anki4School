@@ -5,6 +5,7 @@ The bridge sends one `multipart/form-data` POST per scanned page to the endpoint
 ## Request
 
 - `POST {EXTRACTION_API_URL}`
+- Header: `Authorization: Bearer <token>`, required whenever the service has an API key configured. The token is stored server-side as the service's `EXTRACTION_API_KEY` (e.g. a Cloud Secret Manager secret) and on the bridge as `EXTRACTION_API_KEY` in its `.env`. Requests without a valid token get `401`.
 - Fields:
   - `image` (file, required): the workbook photo. Content type `image/jpeg`, `image/png`, or `image/webp`; at most 12 MiB.
   - `language_pair` (string, required): `en-de` or `fr-de`.
