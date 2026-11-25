@@ -22,6 +22,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v6
+      - name: Build image
+        run: docker build --tag "${IMAGE}:build" cloud
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -29,19 +31,22 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v3
       - name: Configure docker auth
         run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev
-      - name: Build and push image
-        run: gcloud builds submit cloud --tag ${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.AR_REPO }}/${{ env.IMAGE }}:${{ github.sha }}
+      - name: Push image
+        run: |
+          IMAGE_TAG="${REGION}-docker.pkg.dev/${GOOGLE_CLOUD_PROJECT:?}/${AR_REPO}/${IMAGE}:${GITHUB_SHA}"
+          docker tag "${IMAGE}:build" "$IMAGE_TAG"
+          docker push "$IMAGE_TAG"
       - name: Deploy to Cloud Run
         run: |
-          gcloud run deploy ${{ env.SERVICE }} \
-            --image ${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.AR_REPO }}/${{ env.IMAGE }}:${{ github.sha }} \
-            --region ${{ env.REGION }} \
-            --service-account wortkarten-run@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com \
+          gcloud run deploy "$SERVICE" \
+            --image "${REGION}-docker.pkg.dev/${GOOGLE_CLOUD_PROJECT:?}/${AR_REPO}/${IMAGE}:${GITHUB_SHA}" \
+            --region "$REGION" \
+            --service-account "wortkarten-run@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com" \
             --allow-unauthenticated \
             --timeout 120 \
             --max-instances 10 \
             --memory 1Gi \
-            --set-env-vars GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }},VERTEX_LOCATION=${{ env.REGION }},EXTRACTION_MODEL=gemini-2.5-flash \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT},VERTEX_LOCATION=${REGION},EXTRACTION_MODEL=gemini-2.5-flash" \
             --set-secrets EXTRACTION_API_KEY=extraction-api-key:latest
       - name: Print service URL
         run: gcloud run services describe ${{ env.SERVICE }} --region ${{ env.REGION }} --format='value(status.url)'
