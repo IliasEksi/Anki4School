@@ -41,6 +41,7 @@ DB_PATH = DATA_DIR / "wortkarten.sqlite3"
 ANKI_URL = os.getenv("ANKI_CONNECT_URL", "http://127.0.0.1:8765")
 BRIDGE_BIND = os.getenv("WORTKARTEN_BIND", "0.0.0.0" if getattr(sys, "frozen", False) else "127.0.0.1")
 EXTRACTION_URL = os.getenv("EXTRACTION_API_URL", "").rstrip("/")
+EXTRACTION_API_KEY = os.getenv("EXTRACTION_API_KEY", "")
 EXTRACTION_LABEL = os.getenv("EXTRACTION_SERVICE_NAME", "Wortkarten hosted extraction")
 LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
@@ -321,11 +322,13 @@ def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: s
     endpoint = urlparse(EXTRACTION_URL)
     if endpoint.scheme != "https" and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise HTTPException(status_code=500, detail="The hosted extraction endpoint must use HTTPS.")
+    headers = {"Authorization": f"Bearer {EXTRACTION_API_KEY}"} if EXTRACTION_API_KEY else None
     try:
         response = httpx.post(
             EXTRACTION_URL,
             data={"language_pair": language_pair, "format": "tsv"},
             files={"image": ("workbook-page" + {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ""), image, content_type)},
+            headers=headers,
             timeout=90.0,
         )
         response.raise_for_status()

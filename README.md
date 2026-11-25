@@ -21,13 +21,21 @@ By default, the packaged `.env` listens on the PC's network interfaces without a
 
 - Anki Desktop must be installed and running on the PC.
 - Install AnkiConnect in Anki Desktop via **Tools → Add-ons → Get Add-ons**, code `2055492159`, then restart Anki. The bridge uses `http://127.0.0.1:8765` locally.
-- Configure `EXTRACTION_API_URL` in the adjacent `.env` to an operator-hosted multimodal image-to-TSV service. The extraction service is **not included in this repository**. Its model-provider credentials stay server-side, not in the phone app or bridge.
+- Configure `EXTRACTION_API_URL` in the adjacent `.env` to the hosted multimodal image-to-TSV service, plus `EXTRACTION_API_KEY` with the bearer token that service requires. A reference implementation of the service lives in [`cloud/`](cloud/) and deploys to Google Cloud Run (see [cloud/README.md](cloud/README.md)). Its model-provider credentials stay server-side (Cloud Run service account or Secret Manager), never in the phone app or bridge.
 
-The extraction endpoint must accept `multipart/form-data` fields `image`, `language_pair` (`en-de` or `fr-de`), and `format=tsv`, and return JSON with a UTF-8 `tsv` string. See [extraction-service-contract.md](.github/extraction-service-contract.md). The user must explicitly consent before the photo is sent to that configured service. Review its provider, retention, privacy, and cost terms before use.
+The extraction endpoint must accept `multipart/form-data` fields `image`, `language_pair` (`en-de` or `fr-de`), and `format=tsv`, send `Authorization: Bearer $EXTRACTION_API_KEY`, and return JSON with a UTF-8 `tsv` string. See [extraction-service-contract.md](.github/extraction-service-contract.md). The user must explicitly consent before the photo is sent to that configured service. Review its provider, retention, privacy, and cost terms before use.
+
+## Cloud extraction service (Google Cloud Run)
+
+The local bridge handles AnkiConnect on the PC loopback; all LLM calls happen in the cloud service. Deploy it once per operator:
+
+1. Follow the one-time GCP setup in [cloud/README.md](cloud/README.md) (Artifact Registry repo, `extraction-api-key` secret, deploy service account with Workload Identity Federation, GitHub repo secrets/vars).
+2. Push to `main` (or run the **Deploy cloud service** workflow manually) — it builds `cloud/` and deploys to Cloud Run with `EXTRACTION_API_KEY` mounted from Secret Manager.
+3. Put the printed service URL in the bridge `.env` as `EXTRACTION_API_URL` and the secret value as `EXTRACTION_API_KEY`.
 
 ## Configure the visible `.env`
 
-The distributed template defaults to `WORTKARTEN_BIND=0.0.0.0` and `PORT=8000` so the phone can connect. Set `EXTRACTION_API_URL` to the deployed hosted service. Use this open bridge only on a trusted private network. Never put the model-provider key in this file or the phone app.
+The distributed template defaults to `WORTKARTEN_BIND=0.0.0.0` and `PORT=8000` so the phone can connect. Set `EXTRACTION_API_URL` and `EXTRACTION_API_KEY` to the deployed hosted service. Use this open bridge only on a trusted private network. Never put the model-provider key in this file or the phone app.
 
 In phone-hotspot mode, turn on the hotspot, connect the PC to it, double-click the bridge, then open the phone-facing URL printed in the terminal. On ordinary Wi-Fi, connect both devices to the same private Wi-Fi and use the printed PC network URL. If the phone cannot connect, check the PC address, host firewall, and hotspot client-isolation setting. The bridge attempts to print detected private IPv4 addresses, but network hardware/firewall behavior varies.
 
