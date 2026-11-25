@@ -149,18 +149,17 @@ export default function BridgeApp() {
       const response = await request(`/api/batches/${batch.id}/confirm`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entry_ids: includeIds }) });
       const result = await response.json();
       const added = result.results.filter((row: { status: string }) => row.status === 'added').length;
-      const reconciled = result.results.filter((row: { status: string }) => row.status === 'already_added').length;
       const rejected = result.results.filter((row: { status: string }) => row.status === 'duplicate_or_failed').length;
       setBatch((current) => current ? {
         ...current,
         entries: current.entries.map((entry) => {
           const outcome = result.results.find((row: { id: string; status: string }) => row.id === entry.id);
-          if (outcome?.status === 'added' || outcome?.status === 'already_added') return { ...entry, state: 'added' };
+          if (outcome?.status === 'added') return { ...entry, state: 'added' };
           if (outcome?.status === 'duplicate_or_failed') return { ...entry, state: 'failed' };
           return entry;
         }),
       } : current);
-      setNotice(`${added} new note${added === 1 ? '' : 's'} added to “${batch.deck_name}”${reconciled ? `; ${reconciled} earlier addition${reconciled === 1 ? '' : 's'} confirmed` : ''}${rejected ? `; ${rejected} rejected by Anki duplicate prevention` : ''}. Anki will schedule the new cards normally.`);
+      setNotice(`${added} new note${added === 1 ? '' : 's'} added to “${batch.deck_name}”${rejected ? `; ${rejected} rejected by Anki duplicate prevention` : ''}. Anki will schedule the new cards normally.`);
       setConfirming(false); setIncludeIds([]); await refresh();
     } catch (caught) { setError(message(caught)); }
     finally { setAdding(false); }

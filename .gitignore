@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local config and runtime data (real .env files must never be committed)
+.env
+*.sqlite3
+backend/data/
+
+# Dependency and build output
+frontend/node_modules/
+frontend/dist/
+backend/build/
+backend/dist/

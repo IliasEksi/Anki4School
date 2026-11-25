@@ -163,6 +163,33 @@ class RequestBodyTooLarge(Exception):
 
 app.add_middleware(ScanBodyLimit)
 
+
+class CrossSiteGuard:
+    def __init__(self, application):
+        self.application = application
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] == "http"
+            and scope.get("method") in {"POST", "PUT", "PATCH", "DELETE"}
+            and scope.get("path", "").startswith("/api/")
+        ):
+            headers = {key.lower(): value for key, value in scope.get("headers", [])}
+            origin = headers.get(b"origin")
+            if origin:
+                origin_host = urlparse(origin.decode("latin-1")).hostname or ""
+                request_host = urlparse("//" + headers.get(b"host", b"").decode("latin-1")).hostname or ""
+                if origin_host != request_host:
+                    await JSONResponse({"detail": "Cross-site requests are not allowed."}, status_code=403)(scope, receive, send)
+                    return
+            if headers.get(b"sec-fetch-site") == b"cross-site":
+                await JSONResponse({"detail": "Cross-site requests are not allowed."}, status_code=403)(scope, receive, send)
+                return
+        await self.application(scope, receive, send)
+
+
+app.add_middleware(CrossSiteGuard)
+
 FRONTEND_DIST = APP_DIR.parent / "frontend" / "dist"
 if getattr(sys, "frozen", False):
     FRONTEND_DIST = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "frontend" / "dist"
@@ -265,7 +292,7 @@ def parse_tsv(tsv: str, language_pair: str) -> list[tuple[str, str]]:
         return []
     expected = ["German", column]
     header = [cell.strip().lstrip("\ufeff") for cell in rows[0].split("\t")]
-    if header == expected:
+    if [cell.casefold() for cell in header] == [cell.casefold() for cell in expected]:
         rows = rows[1:]
     elif [cell.casefold() for cell in header] in (["german", "english"], ["german", "french"]):
         raise HTTPException(status_code=422, detail=f"The model returned the wrong language columns. Expected German and {column}.")
@@ -298,7 +325,7 @@ def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: s
         response = httpx.post(
             EXTRACTION_URL,
             data={"language_pair": language_pair, "format": "tsv"},
-            files={"image": ("workbook-page" + {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}[content_type], image, content_type)},
+            files={"image": ("workbook-page" + {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ""), image, content_type)},
             timeout=90.0,
         )
         response.raise_for_status()
