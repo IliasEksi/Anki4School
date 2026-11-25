@@ -8,22 +8,17 @@ Reference implementation of the hosted image-to-TSV service described in [../.gi
 
 ## One-time GCP setup
 
+Run once in [Cloud Shell](https://console.cloud.google.com) (or locally after `gcloud auth login`), against a project you own:
+
 ```bash
-PROJECT=<gcp-project>
-REGION=us-central1
-
-gcloud config set project "$PROJECT"
-gcloud services enable run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com aiplatform.googleapis.com
-
-gcloud artifacts repositories create cloud-run-source --repository-format=docker --location="$REGION"
-
-printf '%s' "$(openssl rand -hex 32)" | gcloud secrets create extraction-api-key --data-file=- --replication-policy=automatic
-# Only if using the Gemini API key instead of Vertex AI:
-# gcloud secrets create gemini-api-key --replication-policy=automatic
-# printf '%s' "$GEMINI_API_KEY" | gcloud secrets versions add gemini-api-key --data-file=-
+PROJECT_ID=<gcp-project-id> ./setup-gcp.sh
 ```
 
-The Cloud Run runtime service account needs `roles/aiplatform.user` when using Vertex AI. For CI deploys, create a deploy service account with `roles/run.admin`, `roles/artifactregistry.writer`, `roles/secretmanager.secretAccessor`, `roles/iam.serviceAccountUser`, and Workload Identity Federation for this GitHub repo, then set repo secrets `GCP_SERVICE_ACCOUNT`, `GCP_WORKLOAD_IDENTITY_PROVIDER` and repo variable `GCP_PROJECT_ID`.
+The script is idempotent and follows current GCP least-privilege guidance: it enables the required APIs, creates the `cloud-run-source` Artifact Registry repo, creates the `extraction-api-key` secret with a random value **piped via stdin** (never printed, never in shell history or argv), creates two service accounts (`wortkarten-deploy` for CI, `wortkarten-run` for the Cloud Run runtime) with scoped roles (secret-level `secretAccessor` on the one secret, repo-level Artifact Registry writer for the Cloud Build agent, `roles/aiplatform.user` for Vertex AI, `roles/iam.serviceAccountUser` only on the runtime SA), and sets up Workload Identity Federation with a GitHub OIDC provider whose **attribute condition restricts admission to this repository** (`assertion.repository == 'IliasEksi/Anki4School'`) — required because GitHub uses one issuer for all repos. No service-account keys are created anywhere.
+
+It prints the three GitHub repo settings to configure (secret `GCP_WORKLOAD_IDENTITY_PROVIDER`, secret `GCP_SERVICE_ACCOUNT`, variable `GCP_PROJECT_ID`) and the command to retrieve the bearer token once for the bridge `.env`. Set those under **Settings > Secrets and variables > Actions**.
+
+To use a Gemini API key instead of Vertex AI, additionally create a `gemini-api-key` secret (`printf '%s' "$KEY" | gcloud secrets create gemini-api-key --data-file=- --replication-policy=automatic`) and add `GEMINI_API_KEY=gemini-api-key:latest` to the `--set-secrets` flag below.
 
 ## Deploy
 

@@ -29,7 +29,7 @@ The extraction endpoint must accept `multipart/form-data` fields `image`, `langu
 
 The local bridge handles AnkiConnect on the PC loopback; all LLM calls happen in the cloud service. Deploy it once per operator:
 
-1. Follow the one-time GCP setup in [cloud/README.md](cloud/README.md) (Artifact Registry repo, `extraction-api-key` secret, deploy service account with Workload Identity Federation, GitHub repo secrets/vars).
+1. Run the one-time setup script `PROJECT_ID=<gcp-project> cloud/setup-gcp.sh` in Cloud Shell, then set the GitHub repo secrets/vars it prints (see [cloud/README.md](cloud/README.md)).
 2. Push to `main` (or run the **Deploy cloud service** workflow manually) — it builds `cloud/` and deploys to Cloud Run with `EXTRACTION_API_KEY` mounted from Secret Manager.
 3. Put the printed service URL in the bridge `.env` as `EXTRACTION_API_URL` and the secret value as `EXTRACTION_API_KEY`.
 
