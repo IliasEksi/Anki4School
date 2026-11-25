@@ -186,3 +186,32 @@ def test_uncertain_add_reconciles_stable_note_without_readding(client, monkeypat
     assert retry.status_code == 200, retry.text
     assert retry.json()["results"] == [{"id": entry_id, "status": "added", "note_id": 55}]
     assert add_count == 1
+
+
+def test_state_changing_api_rejects_cross_site_browser_requests(client):
+    cross_site = client.post(
+        "/api/scans",
+        data={"deck_name": "Default", "language_pair": "en-de", "consent": "true"},
+        files={"image": ("page.png", b"image", "image/png")},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert cross_site.status_code == 403
+    fetch_metadata = client.post(
+        "/api/scans",
+        data={"deck_name": "Default", "language_pair": "en-de", "consent": "true"},
+        files={"image": ("page.png", b"image", "image/png")},
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert fetch_metadata.status_code == 403
+    same_host = client.post(
+        "/api/scans",
+        data={"deck_name": "Default", "language_pair": "en-de", "consent": "true"},
+        files={"image": ("page.png", b"image", "image/png")},
+        headers={"Origin": "http://testserver"},
+    )
+    assert same_host.status_code != 403
+
+
+def test_parse_tsv_accepts_case_variant_and_bom_header():
+    assert main.parse_tsv("german\tenglish\nder Baum\tthe tree\n", "en-de") == [("der Baum", "the tree")]
+    assert main.parse_tsv("\ufeffGerman\tEnglish\nder Baum\tthe tree\n", "en-de") == [("der Baum", "the tree")]

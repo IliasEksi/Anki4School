@@ -1,0 +1,24 @@
+# Extraction service contract
+
+The bridge sends one `multipart/form-data` POST per scanned page to the endpoint configured as `EXTRACTION_API_URL` in the bridge's `.env`. The service itself is **not** part of this repository; its model-provider credentials stay server-side.
+
+## Request
+
+- `POST {EXTRACTION_API_URL}`
+- Fields:
+  - `image` (file, required): the workbook photo. Content type `image/jpeg`, `image/png`, or `image/webp`; at most 12 MiB.
+  - `language_pair` (string, required): `en-de` or `fr-de`.
+  - `format` (string, required): must be `tsv`.
+- Transport: HTTPS is required. The bridge refuses plain-HTTP endpoints except `localhost`, `127.0.0.1`, and `::1`. The bridge's client timeout is 90 seconds.
+
+## Response
+
+- HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>"}`.
+- `tsv` is at most 1 MiB.
+- The first row is a header: `German<TAB>English` for `en-de`, `German<TAB>French` for `fr-de`. Header casing is ignored and a leading BOM is tolerated. A header naming the other language pair is rejected by the bridge.
+- Each following row is exactly two tab-separated cells: `German<TAB><other language>`. Cells must be non-empty and at most 300 characters each; rows with any other cell count are rejected.
+- The bridge de-duplicates exact (normalized) pairs within the response before showing the preview.
+
+## Errors
+
+Any non-2xx status, timeout, malformed JSON, or invalid TSV is surfaced to the user as an extraction failure. No Anki notes are added when extraction fails.
