@@ -1,0 +1,49 @@
+name: Infra apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra-apply.yml"
+  workflow_dispatch:
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  TFSTATE_BUCKET: ${{ vars.GCP_TFSTATE_BUCKET }}
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    if: ${{ vars.GCP_PROJECT_ID != '' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_ARGS: >
+        -var=project_id=${{ vars.GCP_PROJECT_ID }}
+        -var=state_bucket=${{ vars.GCP_TFSTATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.x"
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - name: Terraform format
+        run: terraform fmt -check -recursive infra
+      - name: Terraform init
+        working-directory: infra
+        run: terraform init -backend-config="bucket=${TFSTATE_BUCKET}"
+      - name: Terraform plan
+        working-directory: infra
+        run: terraform plan -input=false ${{ env.TF_ARGS }}
+      - name: Terraform apply
+        working-directory: infra
+        run: terraform apply -auto-approve -input=false ${{ env.TF_ARGS }}
+      - name: Print outputs
+        working-directory: infra
+        run: terraform output

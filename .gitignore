@@ -13,3 +13,9 @@ frontend/node_modules/
 frontend/dist/
 backend/build/
 backend/dist/
+
+# Terraform (bootstrap keeps local state; never commit it)
+.terraform/
+*.tfstate
+*.tfstate.backup
+.terraform.lock.hcl

@@ -1,0 +1,72 @@
+resource "google_cloud_run_v2_service" "extraction" {
+  project  = var.project_id
+  name     = var.service_name
+  location = var.region
+
+  deletion_protection = false
+
+  ingress = "INGRESS_TRAFFIC_ALL"
+
+  template {
+    service_account = google_service_account.run.email
+
+    timeout = "120s"
+
+    scaling {
+      max_instance_count = 10
+    }
+
+    containers {
+      # Placeholder for initial creation only. The deploy workflow updates the
+      # image on every push to main; Terraform ignores image changes (see below).
+      image = "us-docker.pkg.dev/cloudrun/container/hello:latest"
+
+      resources {
+        limits = {
+          memory = "1Gi"
+        }
+      }
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+
+      env {
+        name  = "VERTEX_LOCATION"
+        value = var.region
+      }
+
+      env {
+        name  = "EXTRACTION_MODEL"
+        value = var.extraction_model
+      }
+
+      env {
+        name = "EXTRACTION_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.extraction_api_key.secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [template[0].containers[0].image]
+  }
+
+  depends_on = [google_project_service.enabled]
+}
+
+# The bridge calls the service from arbitrary home networks with a bearer
+# token, so unauthenticated invocation at the GCP level is required.
+resource "google_cloud_run_v2_service_iam_binding" "extraction_public" {
+  project  = google_cloud_run_v2_service.extraction.project
+  location = google_cloud_run_v2_service.extraction.location
+  name     = google_cloud_run_v2_service.extraction.name
+  role     = "roles/run.invoker"
+  members  = ["allUsers"]
+}
