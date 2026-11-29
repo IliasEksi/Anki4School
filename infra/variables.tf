@@ -52,5 +52,5 @@ variable "model_base_url" {
 variable "vertex_location" {
   description = "Vertex AI location for MODEL_PROVIDER=vertex. Defaults to the region (EU data residency). Set to 'global' only for models served solely via the global endpoint — this relaxes EU data residency for workbook photos."
   type        = string
-  default     = ""
+  default     = "global"
 }
