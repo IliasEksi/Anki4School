@@ -26,8 +26,8 @@ def post_scan(client, data=None, files=None, headers="default"):
     )
 
 
-def test_healthz_needs_no_auth(client):
-    assert client.get("/healthz").status_code == 200
+def test_health_needs_no_auth(client):
+    assert client.get("/health").status_code == 200
 
 
 def test_extract_returns_sanitized_tsv(client, monkeypatch):

@@ -35,8 +35,11 @@ LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
 app = FastAPI(title="Wortkarten extraction service", version="0.1.0")
 
 
-@app.get("/healthz", include_in_schema=False)
-def healthz() -> dict:
+# The health path is /health, not /healthz: Cloud Run's Google Front End
+# intercepts /healthz for its own health-check machinery and answers 404
+# itself, so requests to /healthz never reach the container.
+@app.get("/health", include_in_schema=False)
+def health() -> dict:
     return {"status": "ok"}
 
 

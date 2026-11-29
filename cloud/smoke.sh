@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end smoke test against a deployed extraction service.
-# Verifies the full HTTP contract: healthz + authenticated /extract with a real
+# Verifies the full HTTP contract: /health + authenticated /extract with a real
 # workbook photo, without assuming any specific model provider.
 #
 # Usage:
@@ -23,9 +23,9 @@ fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 
 [[ -f "$IMAGE" ]] || fail "image file not found: $IMAGE"
 
-echo "== healthz"
-HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/healthz")" || fail "could not reach $BASE/healthz"
-[[ "$HTTP_CODE" == "200" ]] || fail "healthz returned $HTTP_CODE"
+echo "== health"
+HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/health")" || fail "could not reach $BASE/health"
+[[ "$HTTP_CODE" == "200" ]] || fail "health returned $HTTP_CODE"
 echo "  ok ($HTTP_CODE)"
 
 echo "== extract ($PAIR)"
