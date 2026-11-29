@@ -29,7 +29,7 @@ variable "service_name" {
 variable "extraction_model" {
   description = "Model id the extraction service calls (provider-specific, e.g. gemini-2.5-flash, qwen-vl ids)."
   type        = string
-  default     = "gemini-2.5-flash"
+  default     = "gemini-3.5-flash-lite"
 }
 
 variable "model_provider" {
