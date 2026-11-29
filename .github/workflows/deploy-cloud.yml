@@ -13,10 +13,12 @@ env:
   SERVICE: wortkarten-extraction
   AR_REPO: cloud-run-source
   IMAGE: wortkarten-extraction
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    if: ${{ vars.GCP_PROJECT_ID != '' }}
     permissions:
       contents: read
       id-token: write
@@ -30,23 +32,19 @@ jobs:
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v3
       - name: Configure docker auth
-        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev
+        run: gcloud auth configure-docker ${REGION}-docker.pkg.dev
       - name: Push image
         run: |
-          IMAGE_TAG="${REGION}-docker.pkg.dev/${GOOGLE_CLOUD_PROJECT:?}/${AR_REPO}/${IMAGE}:${GITHUB_SHA}"
+          IMAGE_TAG="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${IMAGE}:${GITHUB_SHA}"
           docker tag "${IMAGE}:build" "$IMAGE_TAG"
           docker push "$IMAGE_TAG"
-      - name: Deploy to Cloud Run
+      - name: Update Cloud Run image
+        # Topology (service account, env vars, secrets, limits) is owned by
+        # infra/ (Terraform). This step only points the service at the new image.
         run: |
-          gcloud run deploy "$SERVICE" \
-            --image "${REGION}-docker.pkg.dev/${GOOGLE_CLOUD_PROJECT:?}/${AR_REPO}/${IMAGE}:${GITHUB_SHA}" \
+          gcloud run services update "$SERVICE" \
+            --image "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${IMAGE}:${GITHUB_SHA}" \
             --region "$REGION" \
-            --service-account "wortkarten-run@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com" \
-            --allow-unauthenticated \
-            --timeout 120 \
-            --max-instances 10 \
-            --memory 1Gi \
-            --set-env-vars "GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT},VERTEX_LOCATION=${REGION},EXTRACTION_MODEL=gemini-2.5-flash" \
-            --set-secrets EXTRACTION_API_KEY=extraction-api-key:latest
+            --project "$PROJECT_ID"
       - name: Print service URL
-        run: gcloud run services describe ${{ env.SERVICE }} --region ${{ env.REGION }} --format='value(status.url)'
+        run: gcloud run services describe "$SERVICE" --region "$REGION" --project "$PROJECT_ID" --format='value(status.url)'

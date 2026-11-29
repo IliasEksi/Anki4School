@@ -35,3 +35,5 @@ jobs:
       - name: Run cloud service tests
         run: python -m pytest
         working-directory: cloud
+      - name: Build cloud image (smoke)
+        run: docker build cloud
