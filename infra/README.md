@@ -101,3 +101,11 @@ the env vars on the Cloud Run service. For `model_provider = "openai"`,
 Terraform creates a `model-api-key` secret container; seed its value out of
 band first (see cloud/README.md) or the deploy will fail. The image itself does
 not change.
+
+## Vertex AI location and data residency
+
+`vertex_location` overrides the Vertex AI endpoint location for
+`model_provider = "vertex"` (default: the region, `europe-west3`, keeping
+workbook photos in the EU). Newer Gemini models may be served only via the
+`global` endpoint — set `vertex_location = "global"` for those, understanding
+that the global endpoint does not pin processing to the EU.

@@ -34,7 +34,7 @@ resource "google_cloud_run_v2_service" "extraction" {
 
       env {
         name  = "VERTEX_LOCATION"
-        value = var.region
+        value = var.vertex_location != "" ? var.vertex_location : var.region
       }
 
       env {
