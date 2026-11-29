@@ -49,3 +49,28 @@ PORT=8080 EXTRACTION_API_KEY=test-key GEMINI_API_KEY=<key> .venv/bin/uvicorn ser
 Set `ALLOW_UNAUTHENTICATED=true` only for local smoke tests without a key (the service logs a warning at startup when it is set).
 
 The service rate-limits `/extract` per client IP (`RATE_LIMIT_PER_MINUTE`, default 30) and returns `429` when the limit is exceeded.
+
+## End-to-end smoke test
+
+After any deploy, model change, or token rotation, run the full HTTP path once
+with a real workbook photo (`./smoke.sh` is provider-agnostic — it only speaks
+the HTTP contract above):
+
+```bash
+./smoke.sh "https://<cloud-run-service-url>" "$(gcloud secrets versions access latest --secret=extraction-api-key --project=$PROJECT)" page.jpg
+```
+
+It checks `/healthz`, then an authenticated `POST /extract`, and fails unless
+the response is valid TSV with at least one vocabulary row. Then do one scan
+through the phone UI (photo → consent → preview → add to Anki) to verify the
+bridge and AnkiConnect legs.
+
+## Model and provider choice
+
+The multimodal model is **configuration, not code**: the service reads
+`EXTRACTION_MODEL` (set in `infra/cloudrun.tf`, currently a placeholder value
+pending the final model choice) and calls whichever provider is configured —
+Vertex AI when `GOOGLE_CLOUD_PROJECT` is set, otherwise the Gemini API via
+`GEMINI_API_KEY`. Changing the model is a one-line Terraform variable change;
+switching provider families later means swapping the client block in
+`call_provider`, which is the only provider-specific code.

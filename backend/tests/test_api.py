@@ -221,6 +221,8 @@ def test_extraction_sends_configured_bearer_token(monkeypatch):
     captured = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
@@ -242,3 +244,39 @@ def test_extraction_sends_configured_bearer_token(monkeypatch):
     monkeypatch.setattr(main, "EXTRACTION_API_KEY", "")
     main.extract_tsv(b"image bytes", "page.png", "image/png", "en-de")
     assert captured["headers"] is None
+
+
+def test_extract_maps_cloud_rate_limit_and_auth_errors(monkeypatch):
+    class FakeResponse:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {}
+
+    responses = []
+    def fake_post(url, **kwargs):
+        return responses.pop()
+
+    monkeypatch.setattr(main, "EXTRACTION_URL", "https://extract.example/v1")
+    monkeypatch.setattr(main, "EXTRACTION_API_KEY", "secret-token")
+    monkeypatch.setattr(main.httpx, "post", fake_post)
+
+    responses.append(FakeResponse(429))
+    try:
+        main.extract_tsv(b"image", "page.png", "image/png", "en-de")
+        raise AssertionError("expected HTTPException")
+    except main.HTTPException as exc:
+        assert exc.status_code == 429
+        assert "rate-limiting" in exc.detail
+
+    responses.append(FakeResponse(401))
+    try:
+        main.extract_tsv(b"image", "page.png", "image/png", "en-de")
+        raise AssertionError("expected HTTPException")
+    except main.HTTPException as exc:
+        assert exc.status_code == 502
+        assert "EXTRACTION_API_KEY" in exc.detail
