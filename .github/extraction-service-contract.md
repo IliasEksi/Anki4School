@@ -14,7 +14,7 @@ The bridge sends one `multipart/form-data` POST per scanned page to the endpoint
 
 ## Response
 
-- HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>"}`.
+- HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>", "rows_dropped": <int>}`. `rows_dropped` is optional: consumers must ignore unknown fields, and implementations may omit it.
 - `tsv` is at most 1 MiB.
 - The first row is a header: `German<TAB>English` for `en-de`, `German<TAB>French` for `fr-de`. Header casing is ignored and a leading BOM is tolerated. A header naming the other language pair is rejected by the bridge.
 - Each following row is exactly two tab-separated cells: `German<TAB><other language>`. Cells must be non-empty and at most 300 characters each; rows with any other cell count are rejected.

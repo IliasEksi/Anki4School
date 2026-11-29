@@ -10,6 +10,7 @@ PNG = ("page.png", b"fake image bytes", "image/png")
 def client(monkeypatch):
     monkeypatch.setattr(service, "API_KEY", "test-key")
     monkeypatch.setattr(service, "ALLOW_UNAUTHENTICATED", False)
+    service._request_times.clear()
     with TestClient(service.app) as test_client:
         yield test_client
 
@@ -39,7 +40,7 @@ def test_extract_returns_sanitized_tsv(client, monkeypatch):
     monkeypatch.setattr(service, "call_provider", fake_provider)
     response = post_scan(client)
     assert response.status_code == 200
-    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n"}
+    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0}
     assert seen == {"image": b"fake image bytes", "content_type": "image/png", "language_pair": "en-de"}
 
 
@@ -47,7 +48,7 @@ def test_extract_adds_missing_header_and_normalizes_crlf(client, monkeypatch):
     monkeypatch.setattr(service, "call_provider", lambda *args: "der Baum\tthe tree\r\nder Hund\tthe dog\r\n")
     response = post_scan(client, data={"language_pair": "fr-de", "format": "tsv"})
     assert response.status_code == 200
-    assert response.json() == {"tsv": "German\tFrench\nder Baum\tthe tree\nder Hund\tthe dog\n"}
+    assert response.json() == {"tsv": "German\tFrench\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0}
 
 
 def test_extract_requires_bearer_token(client, monkeypatch):
@@ -91,4 +92,40 @@ def test_extract_maps_provider_failures_to_502(client, monkeypatch):
 
 def test_sanitize_tsv_keeps_valid_rows_and_drops_junk():
     raw = "German\tEnglish\nder Baum\tthe tree\nbad row with three\tcells\there\n\t\nzu lang\t" + "x" * 301 + "\n"
-    assert service.sanitize_tsv(raw, "en-de") == "German\tEnglish\nder Baum\tthe tree\n"
+    assert service.sanitize_tsv(raw, "en-de") == ("German\tEnglish\nder Baum\tthe tree\n", 2)
+
+
+def test_extract_reports_dropped_rows(client, monkeypatch):
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\njunk row\n")
+    assert post_scan(client).json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\n", "rows_dropped": 1}
+
+
+class _StubRequest:
+    def __init__(self, authorization):
+        self.headers = {"authorization": authorization}
+
+
+def test_non_ascii_bearer_token_is_rejected_not_crashed(client):
+    # Header values can carry non-ASCII bytes on the wire; the comparison must
+    # reject them with 401 instead of raising TypeError (500).
+    try:
+        service.require_api_key(_StubRequest("Bearer ünvalïd-tök€n"))
+        raise AssertionError("expected HTTPException")
+    except service.HTTPException as exc:
+        assert exc.status_code == 401
+
+
+def test_extract_rate_limits_per_client_ip(client, monkeypatch):
+    monkeypatch.setattr(service, "RATE_LIMIT_PER_MINUTE", 2)
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
+    assert post_scan(client).status_code == 200
+    assert post_scan(client).status_code == 200
+    assert post_scan(client).status_code == 429
+
+
+def test_extract_rate_limit_isolated_per_ip(client, monkeypatch):
+    monkeypatch.setattr(service, "RATE_LIMIT_PER_MINUTE", 1)
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
+    assert post_scan(client).status_code == 200
+    assert post_scan(client, headers={"Authorization": "Bearer test-key", "X-Forwarded-For": "203.0.113.7"}).status_code == 200
+    assert post_scan(client).status_code == 429

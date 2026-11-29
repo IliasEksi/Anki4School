@@ -46,4 +46,6 @@ EXTRACTION_API_KEY=test-key .venv/bin/python -m pytest
 PORT=8080 EXTRACTION_API_KEY=test-key GEMINI_API_KEY=<key> .venv/bin/uvicorn service:app --port 8080
 ```
 
-Set `ALLOW_UNAUTHENTICATED=true` only for local smoke tests without a key.
+Set `ALLOW_UNAUTHENTICATED=true` only for local smoke tests without a key (the service logs a warning at startup when it is set).
+
+The service rate-limits `/extract` per client IP (`RATE_LIMIT_PER_MINUTE`, default 30) and returns `429` when the limit is exceeded.
