@@ -27,7 +27,24 @@ variable "service_name" {
 }
 
 variable "extraction_model" {
-  description = "Gemini model used by the extraction service."
+  description = "Model id the extraction service calls (provider-specific, e.g. gemini-2.5-flash, qwen-vl ids)."
   type        = string
   default     = "gemini-2.5-flash"
+}
+
+variable "model_provider" {
+  description = "Model provider: 'vertex' (Vertex AI), 'gemini' (Gemini API key), or 'openai' (any OpenAI-compatible endpoint: DashScope, OpenRouter, vLLM, OpenAI)."
+  type        = string
+  default     = "vertex"
+
+  validation {
+    condition     = contains(["vertex", "gemini", "openai"], var.model_provider)
+    error_message = "model_provider must be one of: vertex, gemini, openai."
+  }
+}
+
+variable "model_base_url" {
+  description = "Base URL of the OpenAI-compatible endpoint when model_provider = 'openai' (e.g. https://dashscope-intl.aliyuncs.com/compatible-mode/v1)."
+  type        = string
+  default     = ""
 }

@@ -129,3 +129,81 @@ def test_extract_rate_limit_isolated_per_ip(client, monkeypatch):
     assert post_scan(client).status_code == 200
     assert post_scan(client, headers={"Authorization": "Bearer test-key", "X-Forwarded-For": "203.0.113.7"}).status_code == 200
     assert post_scan(client).status_code == 429
+
+
+def _openai_setup(monkeypatch, **overrides):
+    values = {
+        "MODEL_PROVIDER": "openai",
+        "MODEL": "qwen3-vl-plus",
+        "MODEL_BASE_URL": "https://dashscope.example/compatible-mode/v1",
+        "MODEL_API_KEY": "provider-key",
+        "VERTEX_PROJECT": "",
+        "GEMINI_API_KEY": "",
+    }
+    values.update(overrides)
+    for name, value in values.items():
+        monkeypatch.setattr(service, name, value)
+
+
+def test_openai_provider_calls_compatible_endpoint(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "German\tEnglish\nder Baum\tthe tree\n"}}]}
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return FakeResponse()
+
+    _openai_setup(monkeypatch)
+    monkeypatch.setattr(service.httpx, "post", fake_post)
+    tsv, dropped = service.sanitize_tsv(service.call_provider(b"image bytes", "image/png", "en-de"), "en-de")
+    assert tsv == "German\tEnglish\nder Baum\tthe tree\n"
+    assert dropped == 0
+    assert captured["url"] == "https://dashscope.example/compatible-mode/v1/chat/completions"
+    assert captured["headers"] == {"Authorization": "Bearer provider-key"}
+    assert captured["json"]["model"] == "qwen3-vl-plus"
+    assert captured["json"]["temperature"] == 0.0
+    assert captured["json"]["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_openai_provider_maps_provider_errors(monkeypatch):
+    _openai_setup(monkeypatch)
+
+    class FakeResponse:
+        status_code = 500
+        text = "boom"
+
+        def json(self):
+            return {}
+
+    monkeypatch.setattr(service.httpx, "post", lambda url, **kwargs: FakeResponse())
+    try:
+        service.call_provider(b"image bytes", "image/png", "en-de")
+        raise AssertionError("expected HTTPException")
+    except service.HTTPException as exc:
+        assert exc.status_code == 502
+
+
+def test_openai_provider_requires_base_url_and_key(monkeypatch):
+    _openai_setup(monkeypatch, MODEL_BASE_URL="", MODEL_API_KEY="")
+    try:
+        service.call_provider(b"image bytes", "image/png", "en-de")
+        raise AssertionError("expected HTTPException")
+    except service.HTTPException as exc:
+        assert exc.status_code == 503
+        assert "MODEL_BASE_URL" in exc.detail
+
+
+def test_unknown_provider_is_rejected_with_hint(monkeypatch):
+    _openai_setup(monkeypatch, MODEL_PROVIDER="qwen")
+    try:
+        service.call_provider(b"image bytes", "image/png", "en-de")
+        raise AssertionError("expected HTTPException")
+    except service.HTTPException as exc:
+        assert exc.status_code == 503
+        assert "'vertex', 'gemini', or 'openai'" in exc.detail

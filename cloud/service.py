@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hmac
 import logging
 import os
@@ -8,6 +9,7 @@ import threading
 import time
 from collections import defaultdict, deque
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 
 logger = logging.getLogger("wortkarten.extraction")
@@ -21,6 +23,9 @@ MODEL = os.getenv("EXTRACTION_MODEL", "gemini-2.5-flash")
 VERTEX_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("VERTEX_PROJECT") or ""
 VERTEX_LOCATION = os.getenv("VERTEX_LOCATION", "us-central1")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "vertex" if VERTEX_PROJECT else "gemini" if GEMINI_API_KEY else "").lower()
+MODEL_BASE_URL = os.getenv("MODEL_BASE_URL", "").rstrip("/")
+MODEL_API_KEY = os.getenv("MODEL_API_KEY", "")
 PROVIDER_TIMEOUT_MS = int(os.getenv("PROVIDER_TIMEOUT_SECONDS", "90")) * 1000
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_TSV_BYTES = 1024 * 1024
@@ -76,10 +81,35 @@ def build_prompt(language_pair: str) -> str:
     )
 
 
+def resolve_provider() -> str:
+    """Returns the configured provider or raises a 503 with a specific message."""
+    if MODEL_PROVIDER in ("vertex", "gemini", "openai"):
+        provider = MODEL_PROVIDER
+    elif not MODEL_PROVIDER and (VERTEX_PROJECT or GEMINI_API_KEY):
+        provider = "vertex" if VERTEX_PROJECT else "gemini"
+    else:
+        raise HTTPException(
+            status_code=503,
+            detail=f"MODEL_PROVIDER must be 'vertex', 'gemini', or 'openai' (got '{MODEL_PROVIDER or 'unset'}').",
+        )
+    if provider == "vertex" and not VERTEX_PROJECT:
+        raise HTTPException(status_code=503, detail="MODEL_PROVIDER=vertex requires GOOGLE_CLOUD_PROJECT or VERTEX_PROJECT.")
+    if provider == "gemini" and not GEMINI_API_KEY:
+        raise HTTPException(status_code=503, detail="MODEL_PROVIDER=gemini requires GEMINI_API_KEY.")
+    if provider == "openai" and (not MODEL_BASE_URL or not MODEL_API_KEY):
+        raise HTTPException(status_code=503, detail="MODEL_PROVIDER=openai requires MODEL_BASE_URL and MODEL_API_KEY.")
+    if not MODEL:
+        raise HTTPException(status_code=503, detail="EXTRACTION_MODEL must be set to the model id to call.")
+    return provider
+
+
 def call_provider(image: bytes, content_type: str, language_pair: str) -> str:
-    if not VERTEX_PROJECT and not GEMINI_API_KEY:
-        raise HTTPException(status_code=503, detail="No model provider is configured on the service.")
-    client = get_provider_client()
+    provider = resolve_provider()
+    if provider == "openai":
+        return call_openai_compatible(image, content_type, language_pair)
+    client = get_provider_client(provider)
+    from google.genai import types
+
     try:
         response = client.models.generate_content(
             model=MODEL,
@@ -95,17 +125,57 @@ def call_provider(image: bytes, content_type: str, language_pair: str) -> str:
     return text
 
 
+def call_openai_compatible(image: bytes, content_type: str, language_pair: str) -> str:
+    """Calls any OpenAI-compatible /chat/completions endpoint (DashScope/Qwen,
+    OpenRouter, vLLM, OpenAI, ...) with the image inlined as a data URI."""
+    data_uri = f"data:{content_type};base64,{base64.b64encode(image).decode('ascii')}"
+    payload = {
+        "model": MODEL,
+        "temperature": 0.0,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": build_prompt(language_pair)},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            }
+        ],
+    }
+    try:
+        response = httpx.post(
+            MODEL_BASE_URL + "/chat/completions",
+            json=payload,
+            headers={"Authorization": f"Bearer {MODEL_API_KEY}"},
+            timeout=PROVIDER_TIMEOUT_MS / 1000,
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("provider call failed: %r", exc)
+        raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
+    if response.status_code != 200:
+        logger.warning("provider returned %d: %s", response.status_code, response.text[:500])
+        raise HTTPException(status_code=502, detail="The model provider failed to process this page.")
+    try:
+        text = response.json()["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        logger.warning("provider response malformed: %r", exc)
+        raise HTTPException(status_code=502, detail="The model provider returned an unexpected response shape.") from exc
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=502, detail="The model provider returned an empty response.")
+    return text
+
+
 _provider_client = None
 
 
-def get_provider_client():
+def get_provider_client(provider: str):
     global _provider_client
     if _provider_client is not None:
         return _provider_client
     from google.genai import Client, types
 
     http_options = types.HttpOptions(timeout=PROVIDER_TIMEOUT_MS)
-    if VERTEX_PROJECT:
+    if provider == "vertex":
         _provider_client = Client(vertexai=True, project=VERTEX_PROJECT, location=VERTEX_LOCATION, http_options=http_options)
     else:
         _provider_client = Client(api_key=GEMINI_API_KEY, http_options=http_options)
