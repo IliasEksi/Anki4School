@@ -67,10 +67,28 @@ bridge and AnkiConnect legs.
 
 ## Model and provider choice
 
-The multimodal model is **configuration, not code**: the service reads
-`EXTRACTION_MODEL` (set in `infra/cloudrun.tf`, currently a placeholder value
-pending the final model choice) and calls whichever provider is configured —
-Vertex AI when `GOOGLE_CLOUD_PROJECT` is set, otherwise the Gemini API via
-`GEMINI_API_KEY`. Changing the model is a one-line Terraform variable change;
-switching provider families later means swapping the client block in
-`call_provider`, which is the only provider-specific code.
+Both the model and the provider are **configuration, not code**. The service
+reads `MODEL_PROVIDER` and `EXTRACTION_MODEL` and supports three providers:
+
+| `MODEL_PROVIDER` | Backend | Requires |
+|---|---|---|
+| `vertex` (default) | Vertex AI (Gemini) via the service account | `GOOGLE_CLOUD_PROJECT`, `VERTEX_LOCATION` |
+| `gemini` | Gemini API via key | `GEMINI_API_KEY` |
+| `openai` | Any OpenAI-compatible `/chat/completions` endpoint: DashScope (Qwen), OpenRouter, vLLM, OpenAI | `MODEL_BASE_URL`, `MODEL_API_KEY` (must be a multimodal model) |
+
+To switch (e.g. to Qwen-VL on DashScope), set in Terraform:
+
+```hcl
+model_provider   = "openai"
+model_base_url   = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+extraction_model = "qwen-vl-max-latest"
+```
+
+then seed the provider key once out of band:
+
+```bash
+printf '%s' "$DASHSCOPE_API_KEY" | gcloud secrets create model-api-key --project=$PROJECT --data-file=-
+```
+
+and merge; `Infra apply` redeploys the service with the new env vars. Verify with
+`./smoke.sh`. Note Qwen3-Max is text-only — for photo input use a Qwen-VL model.

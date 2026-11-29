@@ -91,3 +91,13 @@ terraform plan -var project_id=wortkarten-cloud -var state_bucket=wortkarten-tfs
   token in the `extraction-api-key` secret is the application-level auth.
 - Rotate the token with `gcloud secrets versions add` followed by a Cloud Run
   service restart, then update the bridge `.env`.
+
+## Switching model or provider
+
+`infra/variables.tf` exposes `extraction_model`, `model_provider`
+(`vertex` | `gemini` | `openai`), and `model_base_url`. Set them in a
+`terraform.tfvars` or a plan/apply `-var`, then merge: `Infra apply` redeploys
+the env vars on the Cloud Run service. For `model_provider = "openai"`,
+Terraform creates a `model-api-key` secret container; seed its value out of
+band first (see cloud/README.md) or the deploy will fail. The image itself does
+not change.

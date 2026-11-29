@@ -43,6 +43,32 @@ resource "google_cloud_run_v2_service" "extraction" {
       }
 
       env {
+        name  = "MODEL_PROVIDER"
+        value = var.model_provider
+      }
+
+      dynamic "env" {
+        for_each = var.model_base_url != "" ? [1] : []
+        content {
+          name  = "MODEL_BASE_URL"
+          value = var.model_base_url
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.model_provider == "openai" ? [1] : []
+        content {
+          name = "MODEL_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.model_api_key[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      env {
         name = "EXTRACTION_API_KEY"
         value_source {
           secret_key_ref {
