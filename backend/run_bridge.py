@@ -4,7 +4,7 @@ from pathlib import Path
 
 import uvicorn
 
-from app.main import BRIDGE_BIND, EXTRACTION_URL, anki_request, app, private_addresses
+from app.main import BRIDGE_BIND, EXTRACTION_API_KEY, EXTRACTION_URL, anki_request, app, private_addresses
 
 
 def print_startup(host: str, port: int) -> None:
@@ -31,7 +31,10 @@ def print_startup(host: str, port: int) -> None:
     except Exception:
         print("AnkiConnect: unavailable. Open Anki Desktop and verify AnkiConnect is installed.", flush=True)
     if EXTRACTION_URL:
-        print("Hosted extraction service: configured. Image upload still requires user consent.", flush=True)
+        if EXTRACTION_API_KEY:
+            print("Hosted extraction service: configured. Image upload still requires user consent.", flush=True)
+        else:
+            print("Hosted extraction service: URL is set but EXTRACTION_API_KEY is missing; scans will be rejected with 401.", flush=True)
     else:
         print("Hosted extraction service: not configured. Set EXTRACTION_API_URL in the adjacent .env.", flush=True)
     print("Press Ctrl+C to stop the bridge.\n", flush=True)

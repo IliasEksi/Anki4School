@@ -329,8 +329,12 @@ def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: s
             data={"language_pair": language_pair, "format": "tsv"},
             files={"image": ("workbook-page" + {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ""), image, content_type)},
             headers=headers,
-            timeout=90.0,
+            timeout=110.0,
         )
+        if response.status_code == 429:
+            raise HTTPException(status_code=429, detail="The extraction service is rate-limiting this PC. Wait a minute and try again.")
+        if response.status_code == 401:
+            raise HTTPException(status_code=502, detail="The extraction service rejected the bearer token. Check EXTRACTION_API_KEY in the adjacent .env.")
         response.raise_for_status()
         payload = response.json()
     except httpx.TimeoutException as exc:
@@ -448,6 +452,7 @@ def status() -> dict:
         "anki_error": anki_error,
         "anki_version": anki_version,
         "extraction_configured": bool(EXTRACTION_URL),
+        "extraction_key_configured": bool(EXTRACTION_API_KEY),
         "extraction_service": EXTRACTION_LABEL,
         "bridge_hosts": private_addresses(),
         "bridge_port": int(os.getenv("PORT", "8000")),

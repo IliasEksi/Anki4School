@@ -13,7 +13,7 @@ type Entry = {
   state: 'pending' | 'adding' | 'added' | 'failed' | 'duplicate_or_failed';
 };
 type Batch = { id: string; deck_name: string; language_pair: 'en-de' | 'fr-de'; entries: Entry[] };
-type Status = { anki: 'connected' | 'unavailable'; anki_error: string | null; anki_version: number | null; extraction_configured: boolean; extraction_service: string; bridge_hosts: string[]; bridge_port: number; lan_unauthenticated: boolean };
+type Status = { anki: 'connected' | 'unavailable'; anki_error: string | null; anki_version: number | null; extraction_configured: boolean; extraction_key_configured: boolean; extraction_service: string; bridge_hosts: string[]; bridge_port: number; lan_unauthenticated: boolean };
 
 const API = (window as Window & { WORTKARTEN_API_URL?: string }).WORTKARTEN_API_URL || (window.location.port === '5173' ? `http://${window.location.hostname}:8000` : window.location.origin);
 const pairName = (pair: string) => pair === 'fr-de' ? 'French' : 'English';
@@ -192,6 +192,7 @@ export default function BridgeApp() {
         <div className="select-control"><Languages size={16}/><select id="pair-select" value={languagePair} onChange={(event) => setLanguagePair(event.target.value as 'en-de' | 'fr-de')} disabled={busy || Boolean(batch)}><option value="en-de">English ↔ German</option><option value="fr-de">French ↔ German</option></select><ChevronDown size={15}/></div>
         {status?.anki !== 'connected' && <div className="inline-warning"><CircleAlert size={15}/><span>{status?.anki_error || 'Connect to the PC bridge to check Anki. Ensure Anki Desktop and AnkiConnect are running on the PC.'}</span></div>}
         {status && !status.extraction_configured && <div className="inline-warning"><CircleAlert size={15}/><span>Hosted image-to-TSV service is not configured on this PC bridge.</span></div>}
+        {status && status.extraction_configured && !status.extraction_key_configured && <div className="inline-warning"><CircleAlert size={15}/><span>EXTRACTION_API_KEY is missing in the bridge .env; the extraction service will reject scans.</span></div>}
         <div className={`photo-drop ${previewUrl ? 'photo-selected' : ''}`} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); chooseFile(event.dataTransfer.files[0]); }}>
           {previewUrl ? <><img src={previewUrl} alt="Workbook page preview"/><div className="photo-caption"><FileImage size={14}/><span>{file?.name}</span><button onClick={() => chooseFile()} aria-label="Remove selected image"><X size={15}/></button></div></> : <><input ref={input} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => chooseFile(event.target.files?.[0])}/><button className="photo-upload-icon" onClick={() => input.current?.click()} aria-label="Take or choose a photo"><Upload size={20}/></button><b>Take a photo or choose a page</b><span>JPG, PNG or WebP · up to 12 MB</span><button className="browse-photo" onClick={() => input.current?.click()}>Choose image <ArrowRight size={14}/></button></>}
         </div>
