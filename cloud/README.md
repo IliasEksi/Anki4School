@@ -60,7 +60,7 @@ the HTTP contract above):
 ./smoke.sh "https://<cloud-run-service-url>" "$(gcloud secrets versions access latest --secret=extraction-api-key --project=$PROJECT)" page.jpg
 ```
 
-It checks `/healthz`, then an authenticated `POST /extract`, and fails unless
+It checks `/health`, then an authenticated `POST /extract`, and fails unless
 the response is valid TSV with at least one vocabulary row. Then do one scan
 through the phone UI (photo → consent → preview → add to Anki) to verify the
 bridge and AnkiConnect legs.
