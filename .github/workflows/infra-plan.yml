@@ -1,0 +1,70 @@
+name: Infra plan
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra-plan.yml"
+      - ".github/workflows/infra-apply.yml"
+  workflow_dispatch:
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  TFSTATE_BUCKET: ${{ vars.GCP_TFSTATE_BUCKET }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    if: ${{ vars.GCP_PROJECT_ID != '' }}
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      TF_ARGS: >
+        -var=project_id=${{ vars.GCP_PROJECT_ID }}
+        -var=state_bucket=${{ vars.GCP_TFSTATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.x"
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - name: Terraform format
+        run: terraform fmt -check -recursive infra
+      - name: Terraform init
+        working-directory: infra
+        run: terraform init -backend-config="bucket=${TFSTATE_BUCKET}"
+      - name: Terraform plan
+        id: plan
+        working-directory: infra
+        run: |
+          set +e
+          terraform plan -no-color -input=false -detailed-exitcode ${{ env.TF_ARGS }} > plan.txt 2>&1
+          code=$?
+          cat plan.txt
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          # 0 = no changes, 2 = changes present, anything else = failure
+          if [ "$code" -eq 0 ] || [ "$code" -eq 2 ]; then exit 0; else exit 1; fi
+      - name: Post plan as PR comment
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = '';
+            try { plan = fs.readFileSync('${{ github.workspace }}/infra/plan.txt', 'utf8'); } catch {}
+            const body = plan
+              ? `### Terraform plan\n\n\`\`\`\nterraform\n${plan}\n\`\`\`\n\nexitcode=${{ steps.plan.outputs.exitcode }}`
+              : '### Terraform plan\n\nPlan output could not be read; check the workflow logs.';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
