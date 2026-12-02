@@ -3,7 +3,6 @@ from __future__ import annotations
 import html
 import ipaddress
 import json
-import os
 import re
 import sqlite3
 import socket
@@ -17,8 +16,7 @@ from typing import Literal
 from urllib.parse import urlparse
 
 import httpx
-from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,24 +24,12 @@ from pydantic import BaseModel, Field
 from starlette.formparsers import MultiPartParser
 from starlette.responses import JSONResponse
 
+from app import config
+
 APP_DIR = Path(__file__).resolve().parents[1]
-if getattr(sys, "frozen", False):
-    DISTRIBUTION_DIR = Path(sys.executable).resolve().parent
-else:
-    DISTRIBUTION_DIR = APP_DIR
-load_dotenv(DISTRIBUTION_DIR / ".env", override=False)
-if os.getenv("WORTKARTEN_DATA_DIR"):
-    DATA_DIR = Path(os.environ["WORTKARTEN_DATA_DIR"])
-elif getattr(sys, "frozen", False):
-    DATA_DIR = DISTRIBUTION_DIR
-else:
-    DATA_DIR = APP_DIR / "data"
+DATA_DIR = config.data_dir()
 DB_PATH = DATA_DIR / "wortkarten.sqlite3"
-ANKI_URL = os.getenv("ANKI_CONNECT_URL", "http://127.0.0.1:8765")
-BRIDGE_BIND = os.getenv("WORTKARTEN_BIND", "0.0.0.0" if getattr(sys, "frozen", False) else "127.0.0.1")
-EXTRACTION_URL = os.getenv("EXTRACTION_API_URL", "").rstrip("/")
-EXTRACTION_API_KEY = os.getenv("EXTRACTION_API_KEY", "")
-EXTRACTION_LABEL = os.getenv("EXTRACTION_SERVICE_NAME", "Wortkarten hosted extraction")
+ANKI_URL = config.ANKI_URL
 LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_TSV_BYTES = 1024 * 1024
@@ -176,6 +162,13 @@ class RequestBodyTooLarge(Exception):
 app.add_middleware(ScanBodyLimit)
 
 
+def is_loopback(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+
 def allowed_host(host: str) -> bool:
     """Only loopback/private IP literals and local machine names may address the
     bridge. Rejecting other domain names blocks DNS-rebinding attacks."""
@@ -200,6 +193,10 @@ class CrossSiteGuard:
             raw_host = dict(scope.get("headers", [])).get(b"host", b"").decode("latin-1")
             if not allowed_host(urlparse("//" + raw_host).hostname or ""):
                 await JSONResponse({"detail": "Unknown host. Open the bridge by its IP address."}, status_code=400)(scope, receive, send)
+                return
+            client_host = (scope.get("client") or ("", 0))[0]
+            if not config.load_settings().lan_access and not is_loopback(client_host):
+                await JSONResponse({"detail": "Phone access is turned off. Turn it on in the bridge settings on the PC."}, status_code=403)(scope, receive, send)
                 return
         if (
             scope["type"] == "http"
@@ -349,19 +346,39 @@ def parse_tsv(tsv: str, language_pair: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def service_headers(base_url: str, token: str) -> dict:
+    endpoint = urlparse(base_url)
+    if endpoint.scheme != "https" and endpoint.hostname not in config.LOCAL_HOSTS:
+        raise HTTPException(status_code=500, detail="The extraction service must use HTTPS.")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def check_access(base_url: str, token: str) -> str:
+    """Asks the service which install a token belongs to; raises a user-facing error."""
+    headers = service_headers(base_url, token)
+    try:
+        response = httpx.get(f"{base_url}/whoami", headers=headers, timeout=15.0)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach the extraction service at {urlparse(base_url).hostname}. Check the PC's internet connection.") from exc
+    if response.status_code in (401, 403):
+        raise HTTPException(status_code=422, detail="The extraction service did not accept this access code. Ask for a new one.")
+    try:
+        response.raise_for_status()
+        install = response.json().get("install")
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        raise HTTPException(status_code=502, detail="The extraction service gave an unexpected answer. Try again later.") from exc
+    return str(install or "")
+
+
 def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: str) -> str:
-    if not EXTRACTION_URL:
-        raise HTTPException(
-            status_code=503,
-            detail="The hosted multimodal extraction service is not configured. Set EXTRACTION_API_URL on the bridge host.",
-        )
-    endpoint = urlparse(EXTRACTION_URL)
-    if endpoint.scheme != "https" and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
-        raise HTTPException(status_code=500, detail="The hosted extraction endpoint must use HTTPS.")
-    headers = {"Authorization": f"Bearer {EXTRACTION_API_KEY}"} if EXTRACTION_API_KEY else None
+    base_url = config.load_settings().extraction_url
+    token = config.get_token()
+    if not base_url or not token:
+        raise HTTPException(status_code=503, detail="This bridge is not set up yet. Enter the access code in the settings on the PC.")
+    headers = service_headers(base_url, token)
     try:
         response = httpx.post(
-            EXTRACTION_URL,
+            f"{base_url}/extract",
             data={"language_pair": language_pair, "format": "tsv"},
             files={"image": ("workbook-page" + {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ""), image, content_type)},
             headers=headers,
@@ -370,7 +387,7 @@ def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: s
         if response.status_code == 429:
             raise HTTPException(status_code=429, detail="The extraction service is rate-limiting this PC. Wait a minute and try again.")
         if response.status_code == 401:
-            raise HTTPException(status_code=502, detail="The extraction service rejected the bearer token. Check EXTRACTION_API_KEY in the adjacent .env.")
+            raise HTTPException(status_code=502, detail="The extraction service no longer accepts this PC's access code. Ask for a new code and enter it in the settings on the PC.")
         response.raise_for_status()
         payload = response.json()
     except httpx.TimeoutException as exc:
@@ -502,13 +519,49 @@ def status() -> dict:
         "anki": anki_status,
         "anki_error": anki_error,
         "anki_version": anki_version,
-        "extraction_configured": bool(EXTRACTION_URL),
-        "extraction_key_configured": bool(EXTRACTION_API_KEY),
-        "extraction_service": EXTRACTION_LABEL,
+        **settings_payload(),
         "bridge_hosts": private_addresses(),
-        "bridge_port": int(os.getenv("PORT", "8000")),
-        "lan_unauthenticated": BRIDGE_BIND in {"0.0.0.0", "::"},
+        "bridge_port": config.PORT,
     }
+
+
+def settings_payload() -> dict:
+    """Public view of the settings. Never includes the token."""
+    settings = config.load_settings()
+    return {
+        "configured": config.is_configured(),
+        "service_host": urlparse(settings.extraction_url).hostname or "",
+        "install_name": settings.install_name,
+        "lan_access": settings.lan_access,
+        "token_storage": settings.token_storage,
+    }
+
+
+class SettingsUpdate(BaseModel):
+    access_code: str | None = Field(default=None, max_length=2000)
+    lan_access: bool | None = None
+
+
+@app.get("/api/settings")
+def get_settings() -> dict:
+    return settings_payload()
+
+
+@app.put("/api/settings")
+def update_settings(payload: SettingsUpdate, request: Request) -> dict:
+    # Only the PC itself may change the access code or open the bridge to the LAN.
+    if not is_loopback(request.client.host if request.client else ""):
+        raise HTTPException(status_code=403, detail="Settings can only be changed on the PC that runs the bridge.")
+    if payload.access_code is not None:
+        try:
+            base_url, token = config.decode_access_code(payload.access_code)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        install = check_access(base_url, token)
+        config.save_access(base_url, token, install)
+    if payload.lan_access is not None:
+        config.set_lan_access(payload.lan_access)
+    return settings_payload()
 
 
 @app.get("/api/decks")
@@ -724,4 +777,4 @@ def get_batch(batch_id: str) -> dict:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host=BRIDGE_BIND, port=int(os.getenv("PORT", "8000")), access_log=False)
+    uvicorn.run(app, host="0.0.0.0", port=config.PORT, access_log=False)

@@ -1,18 +1,28 @@
-import os
 import re
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main
+from app import config, main
+
+SERVICE_URL = "https://extract.example"
+
+
+@pytest.fixture(autouse=True)
+def bridge_home(tmp_path, monkeypatch):
+    # Self-contained settings per test; the token goes to a file, never the OS keychain.
+    monkeypatch.setenv("WORTKARTEN_HOME", str(tmp_path))
+    config.reset_cache()
+    yield tmp_path
+    config.reset_cache()
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.sqlite3")
-    monkeypatch.setattr(main, "EXTRACTION_URL", "https://extract.example/v1/page")
-    with TestClient(main.app, base_url="http://127.0.0.1") as test_client:
+    config.save_access(SERVICE_URL, "test-token", "test-pc")
+    with TestClient(main.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as test_client:
         yield test_client
 
 
@@ -129,13 +139,75 @@ def test_bridge_serves_embedded_phone_frontend(client):
     assert "/assets/" in response.text
 
 
-def test_adjacent_env_is_the_config_source_not_per_user_config(tmp_path, monkeypatch):
-    adjacent_env = tmp_path / ".env"
-    adjacent_env.write_text("EXTRACTION_API_URL=https://extract.example/from-adjacent-env\n", encoding="utf-8")
-    monkeypatch.setattr(main, "DISTRIBUTION_DIR", tmp_path)
-    monkeypatch.setattr(main, "EXTRACTION_URL", "")
-    assert main.load_dotenv(adjacent_env, override=True)
-    assert os.environ["EXTRACTION_API_URL"] == "https://extract.example/from-adjacent-env"
+def test_access_code_round_trips_and_rejects_garbage():
+    code = config.encode_access_code("https://svc.example/extract", "abc123")
+    assert code.startswith("wk1-")
+    # Copy/paste may wrap the code; the /extract suffix is tolerated.
+    assert config.decode_access_code(code[:10] + "\n " + code[10:]) == ("https://svc.example", "abc123")
+    for bad in ("", "hello", "wk1-!!!", config.encode_access_code("ftp://svc.example", "t"),
+                config.encode_access_code("http://svc.example", "t"), config.encode_access_code("https://svc.example", "")):
+        with pytest.raises(ValueError):
+            config.decode_access_code(bad)
+    # Plain HTTP is allowed only for a service on this machine (development).
+    assert config.decode_access_code(config.encode_access_code("http://127.0.0.1:8080", "t")) == ("http://127.0.0.1:8080", "t")
+
+
+def test_settings_persist_and_token_stays_out_of_settings_file(bridge_home):
+    config.save_access(SERVICE_URL, "secret-token", "lena-laptop")
+    config.set_lan_access(True)
+    config.reset_cache()
+    settings = config.load_settings()
+    assert (settings.extraction_url, settings.install_name, settings.lan_access, settings.token_storage) == (SERVICE_URL, "lena-laptop", True, "file")
+    assert config.get_token() == "secret-token"
+    assert "secret-token" not in (bridge_home / "config" / "settings.json").read_text(encoding="utf-8")
+
+
+def test_token_uses_keyring_and_falls_back_to_file(bridge_home, monkeypatch):
+    store = {}
+    monkeypatch.setattr(config, "_use_keyring", lambda: True)
+    monkeypatch.setattr(config.keyring, "set_password", lambda service, user, value: store.__setitem__((service, user), value))
+    monkeypatch.setattr(config.keyring, "get_password", lambda service, user: store.get((service, user)))
+    assert config.save_access(SERVICE_URL, "kr-token", "pc").token_storage == "keyring"
+    assert config.get_token() == "kr-token"
+    assert not (bridge_home / "config" / "token").exists()
+
+    def no_backend(*_args):
+        raise config.KeyringError("no backend")
+
+    monkeypatch.setattr(config.keyring, "set_password", no_backend)
+    monkeypatch.setattr(config.keyring, "get_password", no_backend)
+    assert config.save_access(SERVICE_URL, "file-token", "pc").token_storage == "file"
+    assert config.get_token() == "file-token"
+
+
+def test_settings_can_only_be_changed_from_the_pc(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.sqlite3")
+    monkeypatch.setattr(main, "check_access", lambda url, token: "lena-laptop")
+    code = config.encode_access_code(SERVICE_URL, "new-token")
+    config.set_lan_access(True)
+    with TestClient(main.app, base_url="http://192.168.1.20:8000", client=("192.168.1.30", 5000)) as phone:
+        assert phone.get("/api/settings").json()["configured"] is False
+        assert phone.put("/api/settings", json={"access_code": code}).status_code == 403
+        assert phone.put("/api/settings", json={"lan_access": False}).status_code == 403
+    with TestClient(main.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 5000)) as pc:
+        assert pc.put("/api/settings", json={"access_code": "wk1-garbage"}).status_code == 422
+        saved = pc.put("/api/settings", json={"access_code": code})
+        assert saved.status_code == 200
+        assert saved.json() == {"configured": True, "service_host": "extract.example", "install_name": "lena-laptop", "lan_access": True, "token_storage": "file"}
+        assert "new-token" not in pc.get("/api/status").text
+    assert config.get_token() == "new-token"
+
+
+def test_phone_access_toggle_takes_effect_without_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.sqlite3")
+    monkeypatch.setattr(main, "anki_request", lambda *_args, **_kwargs: {})
+    config.set_lan_access(False)
+    with TestClient(main.app, base_url="http://192.168.1.20:8000", client=("192.168.1.30", 5000)) as phone, \
+         TestClient(main.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 5000)) as pc:
+        assert phone.get("/api/decks").status_code == 403
+        assert pc.get("/api/decks").status_code == 200
+        assert pc.put("/api/settings", json={"lan_access": True}).status_code == 200
+        assert phone.get("/api/decks").status_code == 200
 
 
 def test_uncertain_add_reconciles_stable_note_without_readding(client, monkeypatch):
@@ -234,14 +306,14 @@ def test_extraction_sends_configured_bearer_token(monkeypatch):
         return FakeResponse()
 
     monkeypatch.setattr(main.httpx, "post", fake_post)
-    monkeypatch.setattr(main, "EXTRACTION_URL", "https://extract.example/v1")
-    monkeypatch.setattr(main, "EXTRACTION_API_KEY", "secret-token")
+    with pytest.raises(main.HTTPException) as not_set_up:
+        main.extract_tsv(b"image bytes", "page.png", "image/png", "en-de")
+    assert not_set_up.value.status_code == 503
+    config.save_access(SERVICE_URL, "secret-token", "pc")
     tsv = main.extract_tsv(b"image bytes", "page.png", "image/png", "en-de")
     assert tsv == "German\tEnglish\nder Baum\tthe tree\n"
+    assert captured["url"] == f"{SERVICE_URL}/extract"
     assert captured["headers"] == {"Authorization": "Bearer secret-token"}
-    monkeypatch.setattr(main, "EXTRACTION_API_KEY", "")
-    main.extract_tsv(b"image bytes", "page.png", "image/png", "en-de")
-    assert captured["headers"] is None
 
 
 def test_extract_maps_cloud_rate_limit_and_auth_errors(monkeypatch):
@@ -259,8 +331,7 @@ def test_extract_maps_cloud_rate_limit_and_auth_errors(monkeypatch):
     def fake_post(url, **kwargs):
         return responses.pop()
 
-    monkeypatch.setattr(main, "EXTRACTION_URL", "https://extract.example/v1")
-    monkeypatch.setattr(main, "EXTRACTION_API_KEY", "secret-token")
+    config.save_access(SERVICE_URL, "secret-token", "pc")
     monkeypatch.setattr(main.httpx, "post", fake_post)
 
     responses.append(FakeResponse(429))
@@ -277,7 +348,7 @@ def test_extract_maps_cloud_rate_limit_and_auth_errors(monkeypatch):
         raise AssertionError("expected HTTPException")
     except main.HTTPException as exc:
         assert exc.status_code == 502
-        assert "EXTRACTION_API_KEY" in exc.detail
+        assert "access code" in exc.detail
 
 
 def make_fake_anki(notes, add_calls):

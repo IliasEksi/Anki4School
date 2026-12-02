@@ -7,7 +7,10 @@ PNG = ("page.png", b"fake image bytes", "image/png")
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, tmp_path):
+    # No mounted token file: the single EXTRACTION_API_KEY fallback applies.
+    monkeypatch.setattr(service, "TOKENS_FILE", str(tmp_path / "missing-tokens"))
+    monkeypatch.setattr(service, "_token_cache", None)
     monkeypatch.setattr(service, "API_KEY", "test-key")
     monkeypatch.setattr(service, "ALLOW_UNAUTHENTICATED", False)
     service._request_times.clear()
@@ -115,33 +118,68 @@ def test_non_ascii_bearer_token_is_rejected_not_crashed(client):
         assert exc.status_code == 401
 
 
-def test_extract_rate_limits_per_client_ip(client, monkeypatch):
-    monkeypatch.setattr(service, "RATE_LIMIT_PER_MINUTE", 2)
+TOKENS = "# installs\nlena-laptop aaa111\nmax-pc bbb222\n"
+
+
+def use_token_file(monkeypatch, tmp_path, text):
+    path = tmp_path / "tokens"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(service, "TOKENS_FILE", str(path))
+    monkeypatch.setattr(service, "_token_cache", None)
+    return path
+
+
+def test_parse_tokens_maps_tokens_to_installs():
+    assert service.parse_tokens(TOKENS) == {"aaa111": "lena-laptop", "bbb222": "max-pc"}
+    # Today's secret value (one bare shared token) keeps working as install "default".
+    assert service.parse_tokens("legacy-token\n") == {"legacy-token": "default"}
+    assert service.parse_tokens("ok tok\nbroken line with spaces\n") == {"tok": "ok"}
+
+
+def test_whoami_names_the_install(client, monkeypatch, tmp_path):
+    use_token_file(monkeypatch, tmp_path, TOKENS)
+    assert client.get("/whoami", headers={"Authorization": "Bearer bbb222"}).json() == {"install": "max-pc"}
+    assert client.get("/whoami").status_code == 401
+    assert client.get("/whoami", headers={"Authorization": "Bearer test-key"}).status_code == 401
+
+
+def test_revoked_token_stops_working_after_cache_expiry(client, monkeypatch, tmp_path):
     monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
-    assert post_scan(client).status_code == 200
-    assert post_scan(client).status_code == 200
-    assert post_scan(client).status_code == 429
+    path = use_token_file(monkeypatch, tmp_path, TOKENS)
+    assert post_scan(client, headers={"Authorization": "Bearer aaa111"}).status_code == 200
+    path.write_text("max-pc bbb222\n", encoding="utf-8")
+    assert post_scan(client, headers={"Authorization": "Bearer aaa111"}).status_code == 200  # still cached
+    monkeypatch.setattr(service, "_token_cache", None)  # cache expired
+    assert post_scan(client, headers={"Authorization": "Bearer aaa111"}).status_code == 401
+    assert post_scan(client, headers={"Authorization": "Bearer bbb222"}).status_code == 200
 
 
-def test_extract_rate_limit_isolated_per_ip(client, monkeypatch):
+def test_rate_limit_is_per_install(client, monkeypatch, tmp_path):
     monkeypatch.setattr(service, "RATE_LIMIT_PER_MINUTE", 1)
     monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
-    assert post_scan(client).status_code == 200
-    assert post_scan(client, headers={"Authorization": "Bearer test-key", "X-Forwarded-For": "203.0.113.7"}).status_code == 200
-    assert post_scan(client).status_code == 429
+    use_token_file(monkeypatch, tmp_path, TOKENS)
+    lena = {"Authorization": "Bearer aaa111"}
+    assert post_scan(client, headers=lena).status_code == 200
+    # A different address does not grant the same install a fresh quota...
+    assert post_scan(client, headers={**lena, "X-Forwarded-For": "203.0.113.7"}).status_code == 429
+    # ...and one busy install does not block another.
+    assert post_scan(client, headers={"Authorization": "Bearer bbb222"}).status_code == 200
 
 
-def test_rate_limit_ignores_spoofed_forwarded_for_prefix(client, monkeypatch):
-    # Cloud Run appends the real client as the last entry; rotating fake
-    # leading entries must not grant a fresh quota.
+def test_unauthenticated_mode_limits_by_last_forwarded_for_entry(client, monkeypatch):
+    # Local testing only. Cloud Run appends the real client as the last entry;
+    # rotating fake leading entries must not grant a fresh quota.
+    monkeypatch.setattr(service, "API_KEY", "")
+    monkeypatch.setattr(service, "ALLOW_UNAUTHENTICATED", True)
     monkeypatch.setattr(service, "RATE_LIMIT_PER_MINUTE", 1)
     monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
 
     def headers(spoofed):
-        return {"Authorization": "Bearer test-key", "X-Forwarded-For": f"{spoofed}, 198.51.100.9"}
+        return {"X-Forwarded-For": f"{spoofed}, 198.51.100.9"}
 
     assert post_scan(client, headers=headers("1.1.1.1")).status_code == 200
     assert post_scan(client, headers=headers("2.2.2.2")).status_code == 429
+    assert post_scan(client, headers={"X-Forwarded-For": "198.51.100.10"}).status_code == 200
 
 
 def test_auth_and_size_are_checked_before_the_body_is_read(client, monkeypatch):

@@ -19,13 +19,14 @@ cd frontend && npm run dev                  # Vite dev server on 127.0.0.1:5173 
 cd backend && python -m pip install -r requirements-dev.txt
 cd backend && python -m pytest                                   # all tests
 cd backend && python -m pytest tests/test_api.py::test_name      # single test
-cd backend && python run_bridge.py                               # run bridge (reads backend/.env)
+WORTKARTEN_HOME=/tmp/wk python run_bridge.py                     # from backend/: run bridge with throwaway settings
 
 # Cloud extraction service
 python -m pip install -r cloud/requirements-dev.txt
 cd cloud && EXTRACTION_API_KEY=test-key python -m pytest
 cd cloud && PORT=8080 EXTRACTION_API_KEY=test-key GEMINI_API_KEY=<key> uvicorn service:app --port 8080
-cd cloud && ./smoke.sh <service-url> <api-key> page.jpg          # end-to-end check against a deployed service
+cd cloud && ./smoke.sh <service-url> <install-token> page.jpg    # end-to-end check against a deployed service
+PROJECT=<gcp-project> cloud/installs.sh add|remove|list [name]   # per-install tokens / access codes
 
 # Standalone executable (platform-specific; frontend must be built first)
 cd backend && pip install -r requirements-build.txt && pyinstaller wortkarten.spec
@@ -36,9 +37,10 @@ cd infra && terraform fmt -check && terraform plan -var project_id=... -var stat
 
 ## Architecture
 
-Three independently deployed parts, linked by the HTTP contract in `.github/extraction-service-contract.md` (multipart `image`/`language_pair`/`format=tsv` + bearer token → `{"tsv": ...}`). Keep bridge and cloud service in sync with that contract when changing either side.
+Three independently deployed parts, linked by the HTTP contract in `.github/extraction-service-contract.md` (access code `wk1-…` = base URL + per-install token; `GET /whoami`; multipart `POST /extract` → `{"tsv": ...}`). Keep bridge and cloud service in sync with that contract when changing either side.
 
-- **`backend/app/main.py`** — the whole bridge in one module. Config is read from `.env` beside the executable when frozen (PyInstaller, `sys.frozen`), else `backend/.env`; module-level constants (`EXTRACTION_URL`, `DB_PATH`, `DATA_DIR`, …) are what tests monkeypatch. Default bind is `0.0.0.0` when frozen, `127.0.0.1` from source. Flow:
+- **`backend/app/config.py`** — all bridge settings; there is no `.env`. Non-secret settings (`extraction_url`, `install_name`, `lan_access`, `token_storage`) go in `settings.json` in the platformdirs user folder; the token goes in the OS keyring (`keyring`, service `wortkarten`), falling back to a 0600 `token` file. `WORTKARTEN_HOME` redirects everything to one folder and forces the file store. Tests use it (autouse fixture in `backend/tests/test_api.py`) so they never touch the real keychain. Settings are cached in memory; call `config.reset_cache()` after changing `WORTKARTEN_HOME`.
+- **`backend/app/main.py`** — the bridge's API in one module. It reads the URL and token from `config` on every extraction, so setup changes apply without a restart. `PUT /api/settings` (access code, phone access) is **loopback-client only**; `GET /api/settings` and `/api/status` never return the token. The bridge always listens on `0.0.0.0`; `CrossSiteGuard` returns 403 to non-loopback clients while `lan_access` is off (the default from source; packaged builds default to on). Tests' default client is `("127.0.0.1", 50000)`. Flow:
   1. `POST /api/scans` → `extract_tsv` (calls cloud; HTTPS required except localhost) → `parse_tsv` → `find_duplicates` → rows stored in SQLite (`bridge_batches`/`bridge_entries`) as a preview batch.
   2. `PUT /api/batches/{id}/entries/{id}` edits preview rows; `POST /api/batches/{id}/confirm` adds selected notes.
   3. Confirm is idempotent/retry-safe and serialized by `_confirm_lock`: each entry id is written to the `WortkartenID` field of the custom note type `Wortkarten Vocabulary` (`ensure_note_model`), and `find_managed_notes` reconciles already-added notes in one query before re-checking duplicates and calling `addNotes`. Rows that turn out to be duplicates are skipped per row (`status: "duplicate"`), not by failing the batch. `anki_note_mappings` records entry→note.
@@ -47,13 +49,13 @@ Three independently deployed parts, linked by the HTTP contract in `.github/extr
   - Middleware: `ScanBodyLimit` (12 MiB image cap, keeps multipart in memory — images must never touch disk or logs) and `CrossSiteGuard`, which (a) rejects any `Host` that is not loopback, a private IP, `localhost`, `*.local` or the machine name (DNS-rebinding guard; tests use `base_url="http://127.0.0.1"`) and (b) rejects cross-origin mutating `/api/` requests. The LAN API has no auth by design.
   - Endpoints that make blocking calls (AnkiConnect, extraction) are plain `def` so they run in the thread pool; keep them that way. The same applies to `extract` in `cloud/service.py`.
   - Serves `frontend/dist` (or `_MEIPASS/frontend/dist` when frozen) at `/` and `/assets`.
-- **`backend/run_bridge.py`** — entrypoint for the exe: prints readiness/LAN URLs, then runs uvicorn.
-- **`frontend/src/BridgeApp.tsx`** — single-component React UI talking to the bridge's `/api/*`.
-- **`cloud/service.py`** — stateless FastAPI extraction service. The `guard_extract` middleware enforces bearer auth (`EXTRACTION_API_KEY`, or `ALLOW_UNAUTHENTICATED=true` for local only), the declared body size and the per-IP rate limit (last `X-Forwarded-For` entry) *before* the multipart body is parsed. `sanitize_tsv` cleans model output. Provider is config, not code: `MODEL_PROVIDER` = `vertex` | `gemini` | `openai` (OpenAI-compatible endpoint via `MODEL_BASE_URL`/`MODEL_API_KEY`), model via `EXTRACTION_MODEL`.
-- **`infra/`** — Terraform owns all GCP topology and Cloud Run env vars/secrets (`variables.tf`: `model_provider`, `extraction_model`, `vertex_location`, …). `vertex_location` defaults to `global`, which is **not** EU-pinned; keep the docs honest about that. `infra/bootstrap/` is applied locally (local state) and owns Workload Identity plus two CI identities: `wortkarten-deploy` (main branch only, the roles the main module needs) and the read-only `wortkarten-plan` (PR plans, `-lock=false`). Terraform ignores the image; `deploy-cloud.yml` only swaps the image. So env var / secret changes go in `infra/cloudrun.tf`, not the deploy workflow.
+- **`backend/run_bridge.py`** — entrypoint for the exe: prints readiness/LAN URLs, opens the setup page in the browser when not configured, then runs uvicorn.
+- **`frontend/src/BridgeApp.tsx`** — React UI talking to the bridge's `/api/*`. `SetupCard` (first-run setup and the settings opened by the gear icon) is shown only when the page is opened on the PC (`ON_PC`); phones see "Finish setup on the PC".
+- **`cloud/service.py`** — stateless FastAPI extraction service. Tokens are per install: `load_tokens()` reads `TOKENS_FILE` (`<name> <token>` lines; a lone bare token = install `default`) with a 60 s cache, falling back to `EXTRACTION_API_KEY` when the file is missing (local dev/tests). The `guard_extract` middleware does bearer auth (`ALLOW_UNAUTHENTICATED=true` for local only) and sets `request.state.install`, then checks the declared body size and the per-install rate limit (per IP only when unauthenticated), all *before* the multipart body is parsed. `/whoami` uses the same auth. `sanitize_tsv` cleans model output. Provider is config, not code: `MODEL_PROVIDER` = `vertex` | `gemini` | `openai` (OpenAI-compatible endpoint via `MODEL_BASE_URL`/`MODEL_API_KEY`), model via `EXTRACTION_MODEL`.
+- **`infra/`** — Terraform owns all GCP topology and Cloud Run env vars/secrets (`variables.tf`: `model_provider`, `extraction_model`, `vertex_location`, …). `vertex_location` defaults to `global`, which is **not** EU-pinned; keep the docs honest about that. `infra/bootstrap/` is applied locally (local state) and owns Workload Identity plus two CI identities: `wortkarten-deploy` (main branch only, the roles the main module needs) and the read-only `wortkarten-plan` (PR plans, `-lock=false`). Terraform ignores the image; `deploy-cloud.yml` only swaps the image. So env var / secret changes go in `infra/cloudrun.tf`, not the deploy workflow. The `extraction-api-key` secret is mounted as a file at `/secrets/tokens` (`latest`) so `cloud/installs.sh` changes apply without a redeploy.
 
 ## CI/CD
 
 - `ci.yml`: builds frontend, runs backend and cloud pytest, docker-builds `cloud/`.
 - Push to `main` touching `cloud/**` → `deploy-cloud.yml` (runs the cloud tests first); touching `infra/**` → `infra-apply.yml`; PRs run `infra-plan.yml`.
-- Tag `v*` → `release.yml` builds Windows/Linux executables and ships each with `backend/.env.example` renamed to `.env`.
+- Tag `v*` → `release.yml` builds the Windows/Linux executables and attaches them to one release (no config file ships). `wortkarten.spec` must keep bundling `keyring.backends` and keyring's metadata, or the exe silently falls back to the token file.

@@ -72,6 +72,20 @@ resource "google_cloud_run_v2_service" "extraction" {
         }
       }
 
+      # Per-install tokens ("<install-name> <token>" lines), read from a file so
+      # cloud/installs.sh can add or revoke installs without a redeploy.
+      env {
+        name  = "TOKENS_FILE"
+        value = "/secrets/tokens"
+      }
+
+      volume_mounts {
+        name       = "tokens"
+        mount_path = "/secrets"
+      }
+
+      # Transitional: images from before the token file only read this env var.
+      # The current image prefers TOKENS_FILE. Remove once the new image is live.
       env {
         name = "EXTRACTION_API_KEY"
         value_source {
@@ -79,6 +93,17 @@ resource "google_cloud_run_v2_service" "extraction" {
             secret  = google_secret_manager_secret.extraction_api_key.secret_id
             version = "latest"
           }
+        }
+      }
+    }
+
+    volumes {
+      name = "tokens"
+      secret {
+        secret = google_secret_manager_secret.extraction_api_key.secret_id
+        items {
+          version = "latest"
+          path    = "tokens"
         }
       }
     }

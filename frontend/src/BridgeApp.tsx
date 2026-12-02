@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp, Cloud, FileImage, Languages, LoaderCircle, Plus, RefreshCw, ScanLine, ShieldCheck, Sparkles, Upload, Wifi, X } from 'lucide-react';
+import { ArrowRight, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp, Cloud, FileImage, KeyRound, Languages, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, Sparkles, Upload, Wifi, X } from 'lucide-react';
 
 type Deck = { id: number; name: string };
 type Entry = {
@@ -14,13 +14,45 @@ type Entry = {
 };
 type ConfirmResult = { id: string; status: 'added' | 'duplicate' | 'duplicate_or_failed'; note_id: number | null };
 type Batch = { id: string; deck_name: string; language_pair: 'en-de' | 'fr-de'; entries: Entry[] };
-type Status = { anki: 'connected' | 'unavailable'; anki_error: string | null; anki_version: number | null; extraction_configured: boolean; extraction_key_configured: boolean; extraction_service: string; bridge_hosts: string[]; bridge_port: number; lan_unauthenticated: boolean };
+type BridgeSettings = { configured: boolean; service_host: string; install_name: string; lan_access: boolean; token_storage: '' | 'keyring' | 'file' };
+type Status = BridgeSettings & { anki: 'connected' | 'unavailable'; anki_error: string | null; anki_version: number | null; bridge_hosts: string[]; bridge_port: number };
+type RequestFn = (path: string, init?: RequestInit) => Promise<Response>;
 
 const API = (window as Window & { WORTKARTEN_API_URL?: string }).WORTKARTEN_API_URL || (window.location.port === '5173' ? `http://${window.location.hostname}:8000` : window.location.origin);
+// Settings can only be changed on the PC itself; the bridge enforces this too.
+const ON_PC = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
 const pairName = (pair: string) => pair === 'fr-de' ? 'French' : 'English';
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
+}
+
+function SetupCard({ settings, request, onChanged, onClose }: { settings: BridgeSettings; request: RequestFn; onChanged: () => Promise<void>; onClose?: () => void }) {
+  const [code, setCode] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState('');
+
+  async function save(body: { access_code?: string; lan_access?: boolean }) {
+    setSaving(true); setProblem('');
+    try {
+      await request('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      setCode('');
+      await onChanged();
+    } catch (caught) { setProblem(message(caught)); }
+    finally { setSaving(false); }
+  }
+
+  const storage = settings.token_storage === 'file' ? 'saved in a private file on this PC (no system credential store found)' : 'saved in the system credential store';
+  return <section className="scan-card setup-card">
+    <div className="scan-card-head"><div><small>{settings.configured ? 'SETTINGS' : 'FIRST-TIME SETUP'}</small><h2>{settings.configured ? 'Bridge settings' : 'Connect this PC'}</h2></div>{onClose && <button className="cancel-icon" aria-label="Close settings" onClick={onClose}><X size={16}/></button>}</div>
+    {settings.configured
+      ? <div className="bridge-info"><span><ShieldCheck size={16}/></span><div><b>Connected{settings.install_name ? ` as “${settings.install_name}”` : ''}</b><small>Extraction service {settings.service_host} · access code {storage}.</small></div></div>
+      : <p className="setup-intro">Enter the access code you were given. It connects this PC to the extraction service. You only need to do this once.</p>}
+    <label className="input-label" htmlFor="access-code">{settings.configured ? 'Replace access code' : 'Access code'}</label>
+    <div className="new-deck-row"><input id="access-code" type="password" autoComplete="off" spellCheck={false} value={code} placeholder="wk1-…" onChange={(event) => setCode(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && code.trim()) void save({ access_code: code }); }}/><button onClick={() => void save({ access_code: code })} disabled={saving || !code.trim()}>{saving ? <LoaderCircle size={15} className="spin"/> : <KeyRound size={15}/>} Save</button></div>
+    <label className="consent-box"><input type="checkbox" checked={settings.lan_access} disabled={saving} onChange={(event) => void save({ lan_access: event.target.checked })}/><span><b>Let phones on this network connect</b><small>Phones open the bridge without signing in. Only turn this on at home or on your own hotspot, never on public Wi-Fi.</small></span></label>
+    {problem && <div className="inline-warning"><CircleAlert size={15}/><span>{problem}</span></div>}
+  </section>;
 }
 
 export default function BridgeApp() {
@@ -40,6 +72,7 @@ export default function BridgeApp() {
   const [createDeckMode, setCreateDeckMode] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   // Edits save on blur; confirm waits for these so it never adds stale text.
   const pendingSaves = useRef(new Set<Promise<void>>());
@@ -54,7 +87,7 @@ export default function BridgeApp() {
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
-  async function request(path: string, init: RequestInit = {}) {
+  async function request(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     let response: Response;
     try { response = await fetch(`${API}${path}`, { ...init, headers }); }
@@ -189,7 +222,9 @@ export default function BridgeApp() {
     finally { setAdding(false); }
   }
 
-  const canScan = Boolean(file && deckName && consent && status?.extraction_configured && status.anki === 'connected');
+  const canScan = Boolean(file && deckName && consent && status?.configured && status.anki === 'connected');
+  const needsSetup = Boolean(status && !status.configured);
+  const showSetup = Boolean(ON_PC && status && (needsSetup || showSettings));
 
   return <div className="bridge-page">
     <header className="bridge-topbar">
@@ -197,11 +232,12 @@ export default function BridgeApp() {
       <div className="bridge-header-actions">
         <span className={`connection-pill ${status?.anki === 'connected' ? 'is-connected' : 'is-disconnected'}`}><span className="connection-dot"/>{status?.anki === 'connected' ? 'Anki connected' : 'Anki offline'}</span>
         <button className="header-icon" title="Refresh connection and decks" onClick={() => void refresh()}><RefreshCw size={16}/></button>
+        {ON_PC && status?.configured && <button className="header-icon" title="Bridge settings" aria-label="Bridge settings" onClick={() => setShowSettings((open) => !open)}><Settings size={16}/></button>}
       </div>
     </header>
 
     <main id="top" className="bridge-main">
-      {status?.lan_unauthenticated && <div className="bridge-message message-warning"><CircleAlert size={16}/><span><b>Trusted network only:</b> this bridge has no sign-in. Any device that can reach this PC can request cards be added to Anki. Do not use public Wi-Fi or expose this port to the internet.</span></div>}
+      {status?.lan_access && <div className="bridge-message message-warning"><CircleAlert size={16}/><span><b>Trusted network only:</b> this bridge has no sign-in. Any device that can reach this PC can request cards be added to Anki. Do not use public Wi-Fi or expose this port to the internet.</span></div>}
       <section className="bridge-intro">
         <div className="bridge-eyebrow"><span/> WORKBOOK TO ANKI, IN ONE FLOW</div>
         <h1>Page in.<br/><em>Practice on.</em></h1>
@@ -210,22 +246,22 @@ export default function BridgeApp() {
         <div className="bridge-info"><span><Wifi size={16}/></span><div><b>Phone + PC on one network</b><small>{status?.bridge_hosts?.length ? `Open ${status.bridge_hosts.map((host) => `http://${host}:${status.bridge_port}`).join(' or ')} on your phone.` : 'Phone hotspot or home Wi-Fi both work. Open the network URL printed in the PC terminal.'}</small></div></div>
       </section>
 
-      <section className="scan-card">
+      {showSetup && status ? <SetupCard settings={status} request={request} onChanged={refresh} onClose={needsSetup ? undefined : () => setShowSettings(false)}/>
+      : needsSetup ? <section className="scan-card setup-card"><div className="scan-card-head"><div><small>SETUP NEEDED</small><h2>Finish setup on the PC</h2></div></div><p className="setup-intro">This bridge is not connected to the extraction service yet. Open the bridge on the PC that runs it and enter the access code there, then reload this page.</p></section>
+      : <section className="scan-card">
         <div className="scan-card-head"><div><small>NEW BATCH</small><h2>Scan a page</h2></div><span className="batch-badge"><Sparkles size={14}/> MULTIMODAL</span></div>
         <label className="input-label" htmlFor="pair-select">Vocabulary languages</label>
         <div className="select-control"><Languages size={16}/><select id="pair-select" value={languagePair} onChange={(event) => setLanguagePair(event.target.value as 'en-de' | 'fr-de')} disabled={busy || Boolean(batch)}><option value="en-de">English ↔ German</option><option value="fr-de">French ↔ German</option></select><ChevronDown size={15}/></div>
         {status?.anki !== 'connected' && <div className="inline-warning"><CircleAlert size={15}/><span>{status?.anki_error || 'Connect to the PC bridge to check Anki. Ensure Anki Desktop and AnkiConnect are running on the PC.'}</span></div>}
-        {status && !status.extraction_configured && <div className="inline-warning"><CircleAlert size={15}/><span>Hosted image-to-TSV service is not configured on this PC bridge.</span></div>}
-        {status && status.extraction_configured && !status.extraction_key_configured && <div className="inline-warning"><CircleAlert size={15}/><span>EXTRACTION_API_KEY is missing in the bridge .env; the extraction service will reject scans.</span></div>}
         <div className={`photo-drop ${previewUrl ? 'photo-selected' : ''}`} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); chooseFile(event.dataTransfer.files[0]); }}>
           {previewUrl ? <><img src={previewUrl} alt="Workbook page preview"/><div className="photo-caption"><FileImage size={14}/><span>{file?.name}</span><button onClick={() => chooseFile()} aria-label="Remove selected image"><X size={15}/></button></div></> : <><input ref={input} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => chooseFile(event.target.files?.[0])}/><button className="photo-upload-icon" onClick={() => input.current?.click()} aria-label="Take or choose a photo"><Upload size={20}/></button><b>Take a photo or choose a page</b><span>JPG, PNG or WebP · up to 12 MB</span><button className="browse-photo" onClick={() => input.current?.click()}>Choose image <ArrowRight size={14}/></button></>}
         </div>
         <label className="input-label deck-label" htmlFor="deck-select">Add new cards to</label>
         {createDeckMode ? <div className="new-deck-row"><input value={newDeck} onChange={(event) => setNewDeck(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void createDeck(); }} placeholder="New Anki deck name" maxLength={100}/><button onClick={() => void createDeck()} disabled={busy || !newDeck.trim()}><Check size={15}/> Create</button><button className="cancel-icon" aria-label="Cancel deck creation" onClick={() => setCreateDeckMode(false)}><X size={16}/></button></div> : <div className="deck-select-row"><div className="select-control"><BookOpen size={16}/><select id="deck-select" value={deckName} onChange={(event) => { setDeckName(event.target.value); localStorage.setItem('wortkarten-deck-name', event.target.value); }} disabled={!decks.length || Boolean(batch)}><option value="">{decks.length ? 'Choose a deck' : 'No Anki decks found'}</option>{decks.map((deck) => <option key={deck.id} value={deck.name}>{deck.name}</option>)}</select><ChevronDown size={15}/></div><button className="create-deck-button" onClick={() => setCreateDeckMode(true)} disabled={Boolean(batch)}><Plus size={15}/> New deck</button></div>}
-        <label className="consent-box"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={!file || busy}/><span><b>Send this page to {status?.extraction_service || 'the hosted model'} for extraction.</b><small>The image is sent to the configured cloud service for one image-to-TSV request. It is not saved by this bridge. Review your service's retention and cost terms.</small></span></label>
+        <label className="consent-box"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={!file || busy}/><span><b>Send this page to {status?.service_host || 'the hosted service'} for extraction.</b><small>The image is sent to the configured cloud service for one image-to-TSV request. It is not saved by this bridge. Review your service's retention and cost terms.</small></span></label>
         <button className="scan-button" onClick={() => void scanPage()} disabled={!canScan || busy}>{busy ? <><LoaderCircle size={17} className="spin"/> Sending page…</> : <><ScanLine size={17}/> Extract and check duplicates <ArrowRight size={16}/></>}</button>
         <div className="scan-card-footer"><span><ShieldCheck size={14}/> Image kept in bridge memory</span><span><Cloud size={14}/> Hosted processing with consent</span></div>
-      </section>
+      </section>}
 
       {(error || notice) && <div className={`bridge-message ${error ? 'message-error' : 'message-success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice(''); }} aria-label="Dismiss"><X size={15}/></button></div>}
 

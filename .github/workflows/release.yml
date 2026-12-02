@@ -45,9 +45,12 @@ jobs:
         run: |
           mkdir -p release
           cp "backend/dist/${{ matrix.artifact }}" "release/${{ matrix.artifact }}"
-          cp backend/.env.example release/.env
-      - name: Create release with binary and .env template
+      - name: Publish binary to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
-        run: gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --notes "Wortkarten bridge $GITHUB_REF_NAME. See README.md; the bundled .env is a template — set EXTRACTION_API_URL. Binaries are not code-signed."
+        # Both matrix jobs publish to the same tag: the first creates the
+        # release, the other uploads its binary to it.
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --notes "Wortkarten bridge $GITHUB_REF_NAME. Download the binary for your system and run it; on first start, enter the access code from your operator on the setup page. Binaries are not code-signed." \
+            || gh release upload "$GITHUB_REF_NAME" release/* --clobber

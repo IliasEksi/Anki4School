@@ -4,3 +4,4 @@
 @media(max-width:390px){.bridge-page{padding:0 12px}.scan-card{padding-left:12px;padding-right:12px}.preview-pair input{font-size:10px}.card-directions span{font-size:7px;padding:4px}.flow-steps{gap:6px}.flow-steps i{width:8px}.create-deck-button{padding:0 7px;font-size:9px}}
 /* Trusted-network warning for the user's unauthenticated LAN mode. */
 .message-warning{justify-content:flex-start;color:#825f2d;background:#fff7e8;border:1px solid #eddfc3;line-height:1.5}.message-warning svg{flex:none}
+.setup-card{padding-bottom:22px}.setup-intro{font-size:11px;line-height:1.6;color:#73796f;margin:0 0 14px}.setup-card .bridge-info{display:flex;max-width:none;margin:0 0 14px;padding:0;border-top:0}
