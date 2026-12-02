@@ -48,7 +48,7 @@ PORT=8080 EXTRACTION_API_KEY=test-key GEMINI_API_KEY=<key> .venv/bin/uvicorn ser
 
 Set `ALLOW_UNAUTHENTICATED=true` only for local smoke tests without a key (the service logs a warning at startup when it is set).
 
-The service rate-limits `/extract` per client IP (`RATE_LIMIT_PER_MINUTE`, default 30) and returns `429` when the limit is exceeded.
+Requests to `/extract` are checked for the bearer token, a declared body size of at most 13 MiB, and the per-client-IP rate limit (`RATE_LIMIT_PER_MINUTE`, default 30, `429` when exceeded) before the upload is parsed. The client IP is the last `X-Forwarded-For` entry, which Cloud Run appends. The limit is per instance, so the effective ceiling is higher when Cloud Run scales out.
 
 ## End-to-end smoke test
 
@@ -72,7 +72,7 @@ reads `MODEL_PROVIDER` and `EXTRACTION_MODEL` and supports three providers:
 
 | `MODEL_PROVIDER` | Backend | Requires |
 |---|---|---|
-| `vertex` (default) | Vertex AI (Gemini) via the service account | `GOOGLE_CLOUD_PROJECT`, `VERTEX_LOCATION` |
+| `vertex` (default) | Vertex AI (Gemini) via the service account | `GOOGLE_CLOUD_PROJECT`, `VERTEX_LOCATION` (default `global`, which is not EU-pinned; see [../infra/README.md](../infra/README.md#vertex-ai-location-and-data-residency)) |
 | `gemini` | Gemini API via key | `GEMINI_API_KEY` |
 | `openai` | Any OpenAI-compatible `/chat/completions` endpoint: DashScope (Qwen), OpenRouter, vLLM, OpenAI | `MODEL_BASE_URL`, `MODEL_API_KEY` (must be a multimodal model) |
 

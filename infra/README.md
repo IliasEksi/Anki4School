@@ -34,10 +34,25 @@ terraform init
 terraform apply -var project_id=wortkarten-cloud -var state_bucket=wortkarten-tfstate
 ```
 
-It prints two values that must go to the repository's Actions secrets:
+It prints three values that must go to the repository's Actions secrets:
 
 - `GCP_WORKLOAD_IDENTITY_PROVIDER`
-- `GCP_SERVICE_ACCOUNT`
+- `GCP_SERVICE_ACCOUNT` (deploy identity, main branch only)
+- `GCP_PLAN_SERVICE_ACCOUNT` (read-only identity for PR plans)
+
+### Upgrading an existing bootstrap
+
+If you bootstrapped before the plan/deploy split, re-run `terraform apply` in
+`infra/bootstrap/` once with the same variables (and the saved local state), then
+add the new `GCP_PLAN_SERVICE_ACCOUNT` secret. The apply also writes down in code
+the project roles the deploy identity needs for the main module. Before applying,
+compare them with what is granted today and remove any hand-made grants that
+are no longer needed:
+
+```bash
+gcloud projects get-iam-policy wortkarten-cloud \
+  --flatten=bindings --filter="bindings.members:wortkarten-deploy@" --format="value(bindings.role)"
+```
 
 Keep `infra/bootstrap/terraform.tfstate*` somewhere safe (it is git-ignored);
 after the first CI apply of the main module this directory is never used again.
@@ -64,11 +79,14 @@ gcloud secrets versions access latest --secret=extraction-api-key --project=wort
   Secrets and variables → Actions → Variables). Both infra workflows read it.
 - `GCP_TFSTATE_BUCKET` must be set as a repository **variable** too (the state
   bucket name, e.g. `wortkarten-tfstate`).
-- Pull requests run `terraform fmt -check`, `init`, and `plan`, and post the
-  plan as a PR comment.
+- Pull requests run `terraform fmt -check`, `init`, and `plan` (as the
+  read-only plan identity, `-lock=false`), and post the plan as a PR comment.
 - Pushes to `main` that touch `infra/**` run `terraform apply`.
-- Pushes to `main` that touch `cloud/**` build and push the image and update
-  the Cloud Run service's image only.
+- Pushes to `main` that touch `cloud/**` run the cloud tests, then build and
+  push the image and update the Cloud Run service's image only.
+- Provider lock files (`.terraform.lock.hcl`) are committed. After changing
+  provider versions, refresh them for both platforms:
+  `terraform providers lock -platform=linux_amd64 -platform=windows_amd64`.
 
 ## Local run
 
@@ -83,9 +101,11 @@ terraform plan -var project_id=wortkarten-cloud -var state_bucket=wortkarten-tfs
 
 ## Security notes
 
-- The WIF provider accepts tokens only from the `Deploy cloud service` workflow
-  on `refs/heads/main` of this repository. Forks and other branches cannot mint
-  GCP credentials.
+- The WIF provider accepts tokens only from this repository's three known
+  workflows, on `refs/heads/main` or from pull requests. Only `main` runs may
+  impersonate the deploy service account; pull requests (whose workflow files
+  the PR author controls) get only the read-only plan service account. Fork PRs
+  cannot mint tokens at all.
 - The Cloud Run service is publicly invokable (`roles/run.invoker` public) by
   design: the desktop bridge calls it from arbitrary home networks. The bearer
   token in the `extraction-api-key` secret is the application-level auth.
@@ -102,10 +122,28 @@ Terraform creates a `model-api-key` secret container; seed its value out of
 band first (see cloud/README.md) or the deploy will fail. The image itself does
 not change.
 
+## Cost guard (one time)
+
+Nothing in Terraform caps model spending. Create a budget with e-mail alerts
+on the project's billing account once:
+
+```bash
+gcloud billing budgets create --billing-account=<BILLING_ACCOUNT_ID> \
+  --display-name="wortkarten" --budget-amount=20 \
+  --filter-projects=projects/wortkarten-cloud \
+  --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0
+```
+
+If the bearer token leaks, rotate it (see above); the per-IP rate limit only
+slows a single client down.
+
 ## Vertex AI location and data residency
 
-`vertex_location` overrides the Vertex AI endpoint location for
-`model_provider = "vertex"` (default: the region, `europe-west3`, keeping
-workbook photos in the EU). Newer Gemini models may be served only via the
-`global` endpoint — set `vertex_location = "global"` for those, understanding
-that the global endpoint does not pin processing to the EU.
+`vertex_location` sets the Vertex AI endpoint location for
+`model_provider = "vertex"`. **The default is `global`**, because newer Gemini
+models (such as the default `extraction_model`) may be served only there. The
+global endpoint does **not** keep workbook photos in the EU.
+
+For EU data residency, set `vertex_location = "europe-west3"` (or `""`, which
+means the region) together with an `extraction_model` that is served in that
+region, e.g. `gemini-2.5-flash`.

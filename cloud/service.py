@@ -11,7 +11,9 @@ from collections import defaultdict, deque
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("wortkarten.extraction")
 
 API_KEY = os.getenv("EXTRACTION_API_KEY", "")
@@ -19,9 +21,9 @@ ALLOW_UNAUTHENTICATED = os.getenv("ALLOW_UNAUTHENTICATED", "false").lower() == "
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))
 if ALLOW_UNAUTHENTICATED:
     logger.warning("ALLOW_UNAUTHENTICATED=true: /extract answers without any bearer token. Use only for local testing.")
-MODEL = os.getenv("EXTRACTION_MODEL", "gemini-2.5-flash")
+MODEL = os.getenv("EXTRACTION_MODEL", "gemini-3.5-flash-lite")
 VERTEX_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("VERTEX_PROJECT") or ""
-VERTEX_LOCATION = os.getenv("VERTEX_LOCATION", "us-central1")
+VERTEX_LOCATION = os.getenv("VERTEX_LOCATION", "global")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "vertex" if VERTEX_PROJECT else "gemini" if GEMINI_API_KEY else "").lower()
 MODEL_BASE_URL = os.getenv("MODEL_BASE_URL", "").rstrip("/")
@@ -29,6 +31,9 @@ MODEL_API_KEY = os.getenv("MODEL_API_KEY", "")
 PROVIDER_TIMEOUT_MS = int(os.getenv("PROVIDER_TIMEOUT_SECONDS", "90")) * 1000
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_TSV_BYTES = 1024 * 1024
+# Multipart overhead on top of the image; larger declared bodies are refused unread.
+MAX_BODY_BYTES = MAX_IMAGE_BYTES + 1024 * 1024
+EXTRACT_PATHS = {"/", "/extract"}
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
 
@@ -58,8 +63,10 @@ _rate_lock = threading.Lock()
 
 
 def check_rate_limit(request: Request) -> None:
+    # Cloud Run appends the real client address as the LAST entry; earlier
+    # entries are whatever the client sent and must not be trusted.
     forwarded = request.headers.get("x-forwarded-for", "")
-    client_ip = forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    client_ip = forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
     now = time.monotonic()
     with _rate_lock:
         times = _request_times[client_ip]
@@ -68,6 +75,22 @@ def check_rate_limit(request: Request) -> None:
         if len(times) >= RATE_LIMIT_PER_MINUTE:
             raise HTTPException(status_code=429, detail="Rate limit exceeded; retry in a minute.")
         times.append(now)
+
+
+@app.middleware("http")
+async def guard_extract(request: Request, call_next):
+    # Runs before FastAPI parses the multipart body, so unauthenticated,
+    # oversized, or rate-limited uploads are rejected without being read.
+    if request.method == "POST" and request.url.path in EXTRACT_PATHS:
+        try:
+            require_api_key(request)
+            content_length = request.headers.get("content-length", "")
+            if content_length and (not content_length.isdigit() or int(content_length) > MAX_BODY_BYTES):
+                raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
+            check_rate_limit(request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    return await call_next(request)
 
 
 def build_prompt(language_pair: str) -> str:
@@ -214,16 +237,16 @@ def sanitize_tsv(text: str, language_pair: str) -> tuple[str, int]:
 
 @app.post("/", include_in_schema=False)
 @app.post("/extract")
-async def extract(request: Request, image: UploadFile = File(...), language_pair: str = Form(...), format: str = Form(...)) -> dict:
-    require_api_key(request)
-    check_rate_limit(request)
+def extract(image: UploadFile = File(...), language_pair: str = Form(...), format: str = Form(...)) -> dict:
+    # Auth, body size, and rate limit are enforced by guard_extract. This is a
+    # plain def so the blocking provider call runs in the thread pool.
     if format != "tsv":
         raise HTTPException(status_code=422, detail="Only format=tsv is supported.")
     if language_pair not in LANGUAGE_COLUMNS:
         raise HTTPException(status_code=422, detail="language_pair must be 'en-de' or 'fr-de'.")
     if image.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=415, detail="image must be image/jpeg, image/png, or image/webp.")
-    image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
+    image_bytes = image.file.read(MAX_IMAGE_BYTES + 1)
     if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
         raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
     started = time.monotonic()

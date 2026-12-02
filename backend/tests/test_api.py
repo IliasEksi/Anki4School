@@ -1,4 +1,5 @@
 import os
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,7 +12,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.sqlite3")
     monkeypatch.setattr(main, "EXTRACTION_URL", "https://extract.example/v1/page")
-    with TestClient(main.app) as test_client:
+    with TestClient(main.app, base_url="http://127.0.0.1") as test_client:
         yield test_client
 
 
@@ -34,7 +35,7 @@ def test_cloud_preview_skips_duplicates_then_adds_new_notes_once(client, monkeyp
         extraction_calls.append((image, filename, content_type, language_pair))
         return "German\tEnglish\ndas Haus\tthe house\nder Baum\tthe tree\n"
 
-    def fake_anki(action, params=None):
+    def fake_anki(action, params=None, **_kwargs):
         params = params or {}
         if action == "version":
             return 6
@@ -78,17 +79,14 @@ def test_cloud_preview_skips_duplicates_then_adds_new_notes_once(client, monkeyp
     assert [entry["duplicate"] for entry in preview["entries"]] == [True, False]
     assert preview["entries"][0]["duplicate_note_id"] == 11
 
-    result = client.post(
-        f"/api/batches/{preview['id']}/confirm",
-        json={"entry_ids": [entry["id"] for entry in preview["entries"]]},
-    )
-    assert result.status_code == 409
-    assert add_calls == []
-
-    new_entry_id = preview["entries"][1]["id"]
-    result = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": [new_entry_id]})
+    # Selecting a flagged duplicate skips that row; the new pair is still added.
+    duplicate_id, new_entry_id = (entry["id"] for entry in preview["entries"])
+    result = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": [duplicate_id, new_entry_id]})
     assert result.status_code == 200
-    assert result.json()["results"] == [{"id": new_entry_id, "status": "added", "note_id": 70}]
+    assert result.json()["results"] == [
+        {"id": duplicate_id, "status": "duplicate", "note_id": None},
+        {"id": new_entry_id, "status": "added", "note_id": 70},
+    ]
     assert len(add_calls) == 1
     assert add_calls[0][0]["deckName"] == "Study::English"
     assert add_calls[0][0]["fields"]["German"] == "der Baum"
@@ -147,7 +145,7 @@ def test_uncertain_add_reconciles_stable_note_without_readding(client, monkeypat
     def fake_extract(*_args):
         return "German\tEnglish\nder Hund\tthe dog\n"
 
-    def fake_anki(action, params=None):
+    def fake_anki(action, params=None, **_kwargs):
         nonlocal saved_note, add_count
         params = params or {}
         if action == "deckNamesAndIds":
@@ -207,7 +205,7 @@ def test_state_changing_api_rejects_cross_site_browser_requests(client):
         "/api/scans",
         data={"deck_name": "Default", "language_pair": "en-de", "consent": "true"},
         files={"image": ("page.png", b"image", "image/png")},
-        headers={"Origin": "http://testserver"},
+        headers={"Origin": "http://127.0.0.1"},
     )
     assert same_host.status_code != 403
 
@@ -280,3 +278,98 @@ def test_extract_maps_cloud_rate_limit_and_auth_errors(monkeypatch):
     except main.HTTPException as exc:
         assert exc.status_code == 502
         assert "EXTRACTION_API_KEY" in exc.detail
+
+
+def make_fake_anki(notes, add_calls):
+    """Minimal AnkiConnect stand-in with a single 'Default' deck."""
+    def fake_anki(action, params=None, **_kwargs):
+        params = params or {}
+        if action == "deckNamesAndIds":
+            return {"Default": 1}
+        if action == "modelNames":
+            return [main.MODEL_NAME]
+        if action == "modelFieldNames":
+            return main.MODEL_FIELDS
+        if action == "findNotes":
+            wanted = re.findall(r'WortkartenID:"([^"]+)"', params["query"])
+            if wanted:
+                return [nid for nid, note in notes.items() if note["fields"].get("WortkartenID", {}).get("value") in wanted]
+            return list(notes)
+        if action == "notesInfo":
+            return [notes[nid] for nid in params["notes"] if nid in notes]
+        if action == "addNotes":
+            add_calls.append(params["notes"])
+            added = []
+            for note in params["notes"]:
+                nid = 100 + len(notes)
+                notes[nid] = {"noteId": nid, "fields": {name: {"value": value} for name, value in note["fields"].items()}}
+                added.append(nid)
+            return added
+        raise AssertionError(action)
+    return fake_anki
+
+
+def existing_note(note_id, german, english):
+    return {"noteId": note_id, "fields": {"German": {"value": german}, "English": {"value": english}, "French": {"value": ""}, "WortkartenID": {"value": ""}}}
+
+
+def scan(client, tsv, monkeypatch):
+    monkeypatch.setattr(main, "extract_tsv", lambda *_args: tsv)
+    response = client.post(
+        "/api/scans",
+        data={"deck_name": "Default", "language_pair": "en-de", "consent": "true"},
+        files={"image": ("page.jpg", b"image", "image/jpeg")},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_host_allowlist_blocks_dns_rebinding(client, monkeypatch):
+    def anki_down(*_args, **_kwargs):
+        raise main.HTTPException(status_code=503, detail="down")
+
+    monkeypatch.setattr(main, "anki_request", anki_down)
+    assert client.get("/api/status", headers={"Host": "evil.example"}).status_code == 400
+    assert client.get("/api/status", headers={"Host": "192.168.1.5:8000"}).status_code == 200
+    assert client.get("/api/status", headers={"Host": "localhost:8000"}).status_code == 200
+    for host in ("127.0.0.1", "10.0.0.2", "172.20.1.1", "::1", "my-pc.local"):
+        assert main.allowed_host(host), host
+    for host in ("", "8.8.8.8", "evil.example", "127.0.0.1.nip.io"):
+        assert not main.allowed_host(host), host
+
+
+def test_confirm_allows_anki_first_field_duplicates_and_skips_new_pair_duplicates(client, monkeypatch):
+    notes, add_calls = {}, []
+    monkeypatch.setattr(main, "anki_request", make_fake_anki(notes, add_calls))
+    preview = scan(client, "German\tEnglish\ndie Bank\tthe bench\nder Baum\tthe tree\n", monkeypatch)
+    assert [entry["duplicate"] for entry in preview["entries"]] == [False, False]
+    bench_id, tree_id = (entry["id"] for entry in preview["entries"])
+
+    # "die Bank / the bench" appears in Anki between preview and confirm.
+    notes[1] = existing_note(1, "die Bank", "the bench")
+    result = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": [bench_id, tree_id]})
+    assert result.status_code == 200, result.text
+    assert [row["status"] for row in result.json()["results"]] == ["duplicate", "added"]
+    assert len(add_calls) == 1 and len(add_calls[0]) == 1
+    assert add_calls[0][0]["options"] == {"allowDuplicate": True}
+    batch = client.get(f"/api/batches/{preview['id']}").json()
+    assert batch["entries"][0]["duplicate"] is True and batch["entries"][0]["duplicate_note_id"] == 1
+
+
+def test_edit_recomputes_duplicate_flag(client, monkeypatch):
+    notes, add_calls = {1: existing_note(1, "das Haus", "the house")}, []
+    monkeypatch.setattr(main, "anki_request", make_fake_anki(notes, add_calls))
+    preview = scan(client, "German\tEnglish\ndas Haus\tthe house\n", monkeypatch)
+    entry = preview["entries"][0]
+    assert entry["duplicate"] is True
+    url = f"/api/batches/{preview['id']}/entries/{entry['id']}"
+
+    edited = client.put(url, json={"german": "das Haus", "other": "the home"})
+    assert edited.status_code == 200
+    assert edited.json()["duplicate"] is False
+    assert client.put(url, json={"german": "das Haus", "other": "the house"}).json()["duplicate"] is True
+    assert client.put(url, json={"german": "  ", "other": "x"}).status_code == 422
+
+
+def test_anki_quote_escapes_search_syntax():
+    assert main.anki_quote(r'a\b"c*d_e') == r'a\\b\"c\*d\_e'

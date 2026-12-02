@@ -1,6 +1,6 @@
 # Extraction service contract
 
-The bridge sends one `multipart/form-data` POST per scanned page to the endpoint configured as `EXTRACTION_API_URL` in the bridge's `.env`. The service itself is **not** part of this repository; its model-provider credentials stay server-side.
+The bridge sends one `multipart/form-data` POST per scanned page to the endpoint configured as `EXTRACTION_API_URL` in the bridge's `.env`. A reference implementation lives in [`cloud/`](../cloud/); any service that follows this contract works. Model-provider credentials stay server-side.
 
 ## Request
 
@@ -10,7 +10,7 @@ The bridge sends one `multipart/form-data` POST per scanned page to the endpoint
   - `image` (file, required): the workbook photo. Content type `image/jpeg`, `image/png`, or `image/webp`; at most 12 MiB.
   - `language_pair` (string, required): `en-de` or `fr-de`.
   - `format` (string, required): must be `tsv`.
-- Transport: HTTPS is required. The bridge refuses plain-HTTP endpoints except `localhost`, `127.0.0.1`, and `::1`. The bridge's client timeout is 90 seconds.
+- Transport: HTTPS is required. The bridge refuses plain-HTTP endpoints except `localhost`, `127.0.0.1`, and `::1`. The bridge's client timeout is 110 seconds; the reference service gives the model provider 90 seconds.
 
 ## Response
 
