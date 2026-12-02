@@ -1,5 +1,5 @@
 output "service_url" {
-  description = "Public URL of the extraction service (set as EXTRACTION_API_URL on the bridge)."
+  description = "Public URL of the extraction service (cloud/installs.sh puts it into each access code)."
   value       = google_cloud_run_v2_service.extraction.uri
 }
 

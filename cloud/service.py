@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -16,6 +17,12 @@ from fastapi.responses import JSONResponse
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("wortkarten.extraction")
 
+# Per-install bearer tokens, one "<install-name> <token>" per line. Mounted from
+# Secret Manager on Cloud Run and re-read every TOKEN_CACHE_SECONDS, so installs
+# can be added or revoked without a redeploy. EXTRACTION_API_KEY (a single token,
+# install "default") is the fallback for local development.
+TOKENS_FILE = os.getenv("TOKENS_FILE", "/secrets/tokens")
+TOKEN_CACHE_SECONDS = 60.0
 API_KEY = os.getenv("EXTRACTION_API_KEY", "")
 ALLOW_UNAUTHENTICATED = os.getenv("ALLOW_UNAUTHENTICATED", "false").lower() == "true"
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))
@@ -34,6 +41,7 @@ MAX_TSV_BYTES = 1024 * 1024
 # Multipart overhead on top of the image; larger declared bodies are refused unread.
 MAX_BODY_BYTES = MAX_IMAGE_BYTES + 1024 * 1024
 EXTRACT_PATHS = {"/", "/extract"}
+UNAUTHENTICATED = "unauthenticated"
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
 
@@ -48,28 +56,74 @@ def health() -> dict:
     return {"status": "ok"}
 
 
-def require_api_key(request: Request) -> None:
-    if not API_KEY:
+def parse_tokens(text: str) -> dict[str, str]:
+    """Maps token -> install name. A lone bare token (the old shared key) is install 'default'."""
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if len(lines) == 1 and len(lines[0].split()) == 1:
+        return {lines[0]: "default"}
+    tokens: dict[str, str] = {}
+    for number, line in enumerate(lines, start=1):
+        parts = line.split()
+        if len(parts) == 2:
+            tokens[parts[1]] = parts[0]
+        else:
+            logger.warning("ignoring malformed token line %d (expected '<install-name> <token>')", number)
+    return tokens
+
+
+_token_cache: tuple[float, dict[str, str]] | None = None
+_token_lock = threading.Lock()
+
+
+def load_tokens() -> dict[str, str]:
+    global _token_cache
+    with _token_lock:
+        now = time.monotonic()
+        if _token_cache is not None and now - _token_cache[0] < TOKEN_CACHE_SECONDS:
+            return _token_cache[1]
+        try:
+            text = Path(TOKENS_FILE).read_text(encoding="utf-8")
+        except OSError:
+            # No mounted file: local development with a single EXTRACTION_API_KEY.
+            return {API_KEY: "default"} if API_KEY else {}
+        _token_cache = (now, parse_tokens(text))
+        return _token_cache[1]
+
+
+def require_api_key(request: Request) -> str:
+    """Returns the install name the bearer token belongs to."""
+    tokens = load_tokens()
+    if not tokens:
         if ALLOW_UNAUTHENTICATED:
-            return
+            return UNAUTHENTICATED
         raise HTTPException(status_code=503, detail="The service has no API key configured.")
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not token or not hmac.compare_digest(token.encode("utf-8"), API_KEY.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="Invalid or missing bearer token.")
+    scheme, _, presented = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() == "bearer" and presented:
+        match = None
+        # Compare against every token (no early exit) so timing reveals nothing.
+        for token, install in tokens.items():
+            if hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8")):
+                match = install
+        if match is not None:
+            return match
+    raise HTTPException(status_code=401, detail="Invalid or missing bearer token.")
 
 
 _request_times: defaultdict[str, deque] = defaultdict(deque)
 _rate_lock = threading.Lock()
 
 
-def check_rate_limit(request: Request) -> None:
-    # Cloud Run appends the real client address as the LAST entry; earlier
-    # entries are whatever the client sent and must not be trusted.
-    forwarded = request.headers.get("x-forwarded-for", "")
-    client_ip = forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
+def check_rate_limit(request: Request, install: str) -> None:
+    """Limits each install; without auth (local testing only) it limits each client IP."""
+    key = f"install:{install}"
+    if install == UNAUTHENTICATED:
+        # Cloud Run appends the real client address as the LAST entry; earlier
+        # entries are whatever the client sent and must not be trusted.
+        forwarded = request.headers.get("x-forwarded-for", "")
+        key = "ip:" + (forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown"))
     now = time.monotonic()
     with _rate_lock:
-        times = _request_times[client_ip]
+        times = _request_times[key]
         while times and now - times[0] >= 60.0:
             times.popleft()
         if len(times) >= RATE_LIMIT_PER_MINUTE:
@@ -81,16 +135,24 @@ def check_rate_limit(request: Request) -> None:
 async def guard_extract(request: Request, call_next):
     # Runs before FastAPI parses the multipart body, so unauthenticated,
     # oversized, or rate-limited uploads are rejected without being read.
-    if request.method == "POST" and request.url.path in EXTRACT_PATHS:
+    extracting = request.method == "POST" and request.url.path in EXTRACT_PATHS
+    if extracting or (request.method == "GET" and request.url.path == "/whoami"):
         try:
-            require_api_key(request)
-            content_length = request.headers.get("content-length", "")
-            if content_length and (not content_length.isdigit() or int(content_length) > MAX_BODY_BYTES):
-                raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
-            check_rate_limit(request)
+            request.state.install = require_api_key(request)
+            if extracting:
+                content_length = request.headers.get("content-length", "")
+                if content_length and (not content_length.isdigit() or int(content_length) > MAX_BODY_BYTES):
+                    raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
+                check_rate_limit(request, request.state.install)
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     return await call_next(request)
+
+
+@app.get("/whoami")
+def whoami(request: Request) -> dict:
+    """Lets a bridge confirm its access code during setup. Auth runs in guard_extract."""
+    return {"install": request.state.install}
 
 
 def build_prompt(language_pair: str) -> str:
@@ -237,7 +299,7 @@ def sanitize_tsv(text: str, language_pair: str) -> tuple[str, int]:
 
 @app.post("/", include_in_schema=False)
 @app.post("/extract")
-def extract(image: UploadFile = File(...), language_pair: str = Form(...), format: str = Form(...)) -> dict:
+def extract(request: Request, image: UploadFile = File(...), language_pair: str = Form(...), format: str = Form(...)) -> dict:
     # Auth, body size, and rate limit are enforced by guard_extract. This is a
     # plain def so the blocking provider call runs in the thread pool.
     if format != "tsv":
@@ -258,7 +320,7 @@ def extract(image: UploadFile = File(...), language_pair: str = Form(...), forma
     except Exception as exc:
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
     logger.info(
-        "extract ok language_pair=%s image_bytes=%d rows=%d dropped=%d seconds=%.1f",
-        language_pair, len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
+        "extract ok install=%s language_pair=%s image_bytes=%d rows=%d dropped=%d seconds=%.1f",
+        request.state.install, language_pair, len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
     )
     return {"tsv": tsv, "rows_dropped": dropped}

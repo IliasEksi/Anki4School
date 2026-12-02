@@ -1,11 +1,20 @@
 # Extraction service contract
 
-The bridge sends one `multipart/form-data` POST per scanned page to the endpoint configured as `EXTRACTION_API_URL` in the bridge's `.env`. A reference implementation lives in [`cloud/`](../cloud/); any service that follows this contract works. Model-provider credentials stay server-side.
+The bridge talks to a service at a base URL `{BASE}` that it learns from the install's access code. It sends one `multipart/form-data` POST per scanned page. A reference implementation lives in [`cloud/`](../cloud/); any service that follows this contract works. Model-provider credentials stay server-side.
+
+## Access codes
+
+An access code is `wk1-` followed by base64url (no padding) of `<BASE> <token>`, with one space between them. Each bridge install gets its own token, so installs can be revoked one at a time. The bridge stores the token in the OS credential store.
+
+## Checking a code
+
+- `GET {BASE}/whoami` with `Authorization: Bearer <token>`.
+- `200` with `{"install": "<install-name>"}` for a valid token; `401` otherwise. The bridge calls this when a user enters a code and saves the code only if the call succeeds.
 
 ## Request
 
-- `POST {EXTRACTION_API_URL}`
-- Header: `Authorization: Bearer <token>`, required whenever the service has an API key configured. The token is stored server-side as the service's `EXTRACTION_API_KEY` (e.g. a Cloud Secret Manager secret) and on the bridge as `EXTRACTION_API_KEY` in its `.env`. Requests without a valid token get `401`.
+- `POST {BASE}/extract`
+- Header: `Authorization: Bearer <token>`, the install's token. Requests without a valid token get `401`.
 - Fields:
   - `image` (file, required): the workbook photo. Content type `image/jpeg`, `image/png`, or `image/webp`; at most 12 MiB.
   - `language_pair` (string, required): `en-de` or `fr-de`.

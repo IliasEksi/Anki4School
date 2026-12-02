@@ -57,21 +57,20 @@ gcloud projects get-iam-policy wortkarten-cloud \
 Keep `infra/bootstrap/terraform.tfstate*` somewhere safe (it is git-ignored);
 after the first CI apply of the main module this directory is never used again.
 
-## Seed the API key (one time)
+## Seed the install tokens (one time)
 
-The bearer token value is never stored in Terraform state. Create the secret
-version out of band:
+Token values are never stored in Terraform state. The `extraction-api-key`
+secret holds one `<install-name> <token>` line per bridge install and is mounted
+into the service as a file. Create it out of band with a first install:
 
 ```bash
-openssl rand -hex 32 | gcloud secrets create extraction-api-key \
+printf 'my-pc %s\n' "$(openssl rand -hex 32)" | gcloud secrets create extraction-api-key \
   --project=wortkarten-cloud --data-file=-
 ```
 
-Retrieve it once to configure the bridge `.env`:
-
-```bash
-gcloud secrets versions access latest --secret=extraction-api-key --project=wortkarten-cloud
-```
+After that, manage installs and print their access codes with
+`cloud/installs.sh` (see [cloud/README.md](../cloud/README.md#installs-and-access-codes)).
+An existing secret holding one bare token keeps working as install `default`.
 
 ## CI
 
@@ -107,10 +106,11 @@ terraform plan -var project_id=wortkarten-cloud -var state_bucket=wortkarten-tfs
   the PR author controls) get only the read-only plan service account. Fork PRs
   cannot mint tokens at all.
 - The Cloud Run service is publicly invokable (`roles/run.invoker` public) by
-  design: the desktop bridge calls it from arbitrary home networks. The bearer
-  token in the `extraction-api-key` secret is the application-level auth.
-- Rotate the token with `gcloud secrets versions add` followed by a Cloud Run
-  service restart, then update the bridge `.env`.
+  design: the desktop bridge calls it from arbitrary home networks. The
+  per-install tokens in the `extraction-api-key` secret are the
+  application-level auth.
+- Revoke a single install with `cloud/installs.sh remove <name>`. It stops
+  working within about a minute, with no restart; other installs are unaffected.
 
 ## Switching model or provider
 
@@ -134,8 +134,8 @@ gcloud billing budgets create --billing-account=<BILLING_ACCOUNT_ID> \
   --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0
 ```
 
-If the bearer token leaks, rotate it (see above); the per-IP rate limit only
-slows a single client down.
+If an access code leaks, revoke that install (see Security notes) and issue a
+new one; the per-install rate limit only slows a single install down.
 
 ## Vertex AI location and data residency
 
