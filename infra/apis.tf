@@ -6,7 +6,6 @@ locals {
     "iamcredentials.googleapis.com",
     "sts.googleapis.com",
     "run.googleapis.com",
-    "cloudbuild.googleapis.com",
     "artifactregistry.googleapis.com",
     "secretmanager.googleapis.com",
     "aiplatform.googleapis.com",

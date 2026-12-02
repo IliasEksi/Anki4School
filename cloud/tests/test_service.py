@@ -131,6 +131,31 @@ def test_extract_rate_limit_isolated_per_ip(client, monkeypatch):
     assert post_scan(client).status_code == 429
 
 
+def test_rate_limit_ignores_spoofed_forwarded_for_prefix(client, monkeypatch):
+    # Cloud Run appends the real client as the last entry; rotating fake
+    # leading entries must not grant a fresh quota.
+    monkeypatch.setattr(service, "RATE_LIMIT_PER_MINUTE", 1)
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
+
+    def headers(spoofed):
+        return {"Authorization": "Bearer test-key", "X-Forwarded-For": f"{spoofed}, 198.51.100.9"}
+
+    assert post_scan(client, headers=headers("1.1.1.1")).status_code == 200
+    assert post_scan(client, headers=headers("2.2.2.2")).status_code == 429
+
+
+def test_auth_and_size_are_checked_before_the_body_is_read(client, monkeypatch):
+    called = []
+    monkeypatch.setattr(service, "call_provider", lambda *args: called.append(args) or "German\tEnglish\na\tb\n")
+    oversized = {"Content-Length": str(service.MAX_BODY_BYTES + 1)}
+    # The declared length is a lie (the body is tiny): a 401/413 proves the
+    # middleware answered from headers alone, without parsing the upload.
+    assert client.post("/extract", content=b"x", headers=oversized).status_code == 401
+    authed = {"Authorization": "Bearer test-key", **oversized}
+    assert client.post("/extract", content=b"x", headers=authed).status_code == 413
+    assert called == []
+
+
 def _openai_setup(monkeypatch, **overrides):
     values = {
         "MODEL_PROVIDER": "openai",

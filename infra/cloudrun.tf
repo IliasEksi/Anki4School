@@ -12,6 +12,10 @@ resource "google_cloud_run_v2_service" "extraction" {
 
     timeout = "120s"
 
+    # Each extraction holds a worker for several seconds of model latency; a
+    # low per-instance concurrency makes Cloud Run scale out instead of queueing.
+    max_instance_request_concurrency = 10
+
     scaling {
       max_instance_count = 10
     }

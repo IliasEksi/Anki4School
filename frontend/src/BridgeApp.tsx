@@ -12,6 +12,7 @@ type Entry = {
   duplicate_note_fields: Record<string, string>;
   state: 'pending' | 'adding' | 'added' | 'failed' | 'duplicate_or_failed';
 };
+type ConfirmResult = { id: string; status: 'added' | 'duplicate' | 'duplicate_or_failed'; note_id: number | null };
 type Batch = { id: string; deck_name: string; language_pair: 'en-de' | 'fr-de'; entries: Entry[] };
 type Status = { anki: 'connected' | 'unavailable'; anki_error: string | null; anki_version: number | null; extraction_configured: boolean; extraction_key_configured: boolean; extraction_service: string; bridge_hosts: string[]; bridge_port: number; lan_unauthenticated: boolean };
 
@@ -40,6 +41,8 @@ export default function BridgeApp() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const input = useRef<HTMLInputElement>(null);
+  // Edits save on blur; confirm waits for these so it never adds stale text.
+  const pendingSaves = useRef(new Set<Promise<void>>());
   const selectedCount = includeIds.length;
   const duplicateCount = useMemo(() => batch?.entries.filter((entry) => entry.duplicate).length || 0, [batch]);
 
@@ -129,12 +132,29 @@ export default function BridgeApp() {
     setBatch((current) => current ? { ...current, entries: current.entries.map((entry) => entry.id === id ? { ...entry, [field]: value } : entry) } : current);
   }
 
-  async function saveEdit(entry: Entry) {
+  async function reloadBatch(batchId: string) {
     try {
-      const response = await request(`/api/batches/${batch?.id}/entries/${entry.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ german: entry.german, other: entry.other }) });
-      const saved: Entry = await response.json();
-      setBatch((current) => current ? { ...current, entries: current.entries.map((row) => row.id === saved.id ? saved : row) } : current);
-    } catch (caught) { setError(message(caught)); }
+      const fresh: Batch = await (await request(`/api/batches/${batchId}`)).json();
+      setBatch((current) => current?.id === batchId ? { ...current, entries: fresh.entries } : current);
+    } catch { /* keep the error from the failed save */ }
+  }
+
+  function saveEdit(entry: Entry) {
+    if (!batch) return;
+    const batchId = batch.id;
+    const task = (async () => {
+      try {
+        const response = await request(`/api/batches/${batchId}/entries/${entry.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ german: entry.german, other: entry.other }) });
+        const saved: Entry = await response.json();
+        setBatch((current) => current ? { ...current, entries: current.entries.map((row) => row.id === saved.id ? saved : row) } : current);
+        if (saved.duplicate) setIncludeIds((current) => current.filter((id) => id !== saved.id));
+      } catch (caught) {
+        setError(message(caught));
+        await reloadBatch(batchId);
+      }
+    })();
+    pendingSaves.current.add(task);
+    void task.finally(() => pendingSaves.current.delete(task));
   }
 
   function toggleEntry(entry: Entry) {
@@ -146,20 +166,24 @@ export default function BridgeApp() {
     if (!batch || !includeIds.length) return;
     setAdding(true); setError(''); setNotice('');
     try {
+      await Promise.allSettled([...pendingSaves.current]);
       const response = await request(`/api/batches/${batch.id}/confirm`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entry_ids: includeIds }) });
-      const result = await response.json();
-      const added = result.results.filter((row: { status: string }) => row.status === 'added').length;
-      const rejected = result.results.filter((row: { status: string }) => row.status === 'duplicate_or_failed').length;
+      const result: { results: ConfirmResult[] } = await response.json();
+      const count = (status: ConfirmResult['status']) => result.results.filter((row) => row.status === status).length;
+      const added = count('added');
+      const rejected = count('duplicate_or_failed');
+      const nowDuplicate = count('duplicate');
       setBatch((current) => current ? {
         ...current,
         entries: current.entries.map((entry) => {
-          const outcome = result.results.find((row: { id: string; status: string }) => row.id === entry.id);
+          const outcome = result.results.find((row) => row.id === entry.id);
           if (outcome?.status === 'added') return { ...entry, state: 'added' };
           if (outcome?.status === 'duplicate_or_failed') return { ...entry, state: 'failed' };
+          if (outcome?.status === 'duplicate') return { ...entry, duplicate: true };
           return entry;
         }),
       } : current);
-      setNotice(`${added} new note${added === 1 ? '' : 's'} added to “${batch.deck_name}”${rejected ? `; ${rejected} rejected by Anki duplicate prevention` : ''}. Anki will schedule the new cards normally.`);
+      setNotice(`${added} new note${added === 1 ? '' : 's'} added to “${batch.deck_name}”${nowDuplicate ? `; ${nowDuplicate} skipped because the pair now exists in the deck` : ''}${rejected ? `; ${rejected} could not be added by Anki` : ''}. Anki will schedule the new cards normally.`);
       setConfirming(false); setIncludeIds([]); await refresh();
     } catch (caught) { setError(message(caught)); }
     finally { setAdding(false); }

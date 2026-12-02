@@ -33,7 +33,9 @@ jobs:
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          # Read-only identity: PR branches control this workflow file, so
+          # they must never get the deploy service account.
+          service_account: ${{ secrets.GCP_PLAN_SERVICE_ACCOUNT }}
       - name: Terraform format
         run: terraform fmt -check -recursive infra
       - name: Terraform init
@@ -44,7 +46,7 @@ jobs:
         working-directory: infra
         run: |
           set +e
-          terraform plan -no-color -input=false -detailed-exitcode ${{ env.TF_ARGS }} > plan.txt 2>&1
+          terraform plan -no-color -input=false -lock=false -detailed-exitcode ${{ env.TF_ARGS }} > plan.txt 2>&1
           code=$?
           cat plan.txt
           echo "exitcode=$code" >> "$GITHUB_OUTPUT"

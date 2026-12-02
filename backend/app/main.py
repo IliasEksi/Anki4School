@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
 import sqlite3
 import socket
 import sys
+import threading
 import uuid
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -52,6 +53,8 @@ MAX_SCAN_BODY_BYTES = MAX_IMAGE_BYTES + 1024 * 1024
 MultiPartParser.spool_max_size = MAX_SCAN_BODY_BYTES + 1
 MODEL_NAME = "Wortkarten Vocabulary"
 MODEL_FIELDS = ["German", "English", "French", "LanguagePair", "WortkartenID"]
+HISTORY_DAYS = 30
+LOCAL_HOSTNAMES = {"localhost", socket.gethostname().casefold()}
 
 
 def now() -> str:
@@ -107,9 +110,17 @@ def initialize_database() -> None:
         )
 
 
+def prune_history() -> None:
+    # Old previews are only needed for retries; Anki keeps the real notes.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).isoformat()
+    with connection() as db:
+        db.execute("DELETE FROM bridge_batches WHERE created_at < ?", (cutoff,))
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database()
+    prune_history()
     yield
 
 
@@ -165,11 +176,31 @@ class RequestBodyTooLarge(Exception):
 app.add_middleware(ScanBodyLimit)
 
 
+def allowed_host(host: str) -> bool:
+    """Only loopback/private IP literals and local machine names may address the
+    bridge. Rejecting other domain names blocks DNS-rebinding attacks."""
+    host = host.rstrip(".").casefold()
+    if not host:
+        return False
+    if host in LOCAL_HOSTNAMES or host.endswith(".local"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback
+
+
 class CrossSiteGuard:
     def __init__(self, application):
         self.application = application
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            raw_host = dict(scope.get("headers", [])).get(b"host", b"").decode("latin-1")
+            if not allowed_host(urlparse("//" + raw_host).hostname or ""):
+                await JSONResponse({"detail": "Unknown host. Open the bridge by its IP address."}, status_code=400)(scope, receive, send)
+                return
         if (
             scope["type"] == "http"
             and scope.get("method") in {"POST", "PUT", "PATCH", "DELETE"}
@@ -227,12 +258,12 @@ def private_addresses() -> list[str]:
     return sorted(addresses)
 
 
-def anki_request(action: str, params: dict | None = None) -> object:
+def anki_request(action: str, params: dict | None = None, timeout: float = 5.0) -> object:
     try:
         response = httpx.post(
             ANKI_URL,
             json={"action": action, "version": 6, "params": params or {}},
-            timeout=5.0,
+            timeout=timeout,
         )
         response.raise_for_status()
         payload = response.json()
@@ -279,6 +310,11 @@ def ensure_note_model() -> None:
             "css": ".card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}",
         },
     )
+
+
+def anki_quote(value: str) -> str:
+    """Escapes a value for use inside a double-quoted Anki search term."""
+    return re.sub(r'([\\"*_])', r"\\\1", value)
 
 
 def normalize(value: str) -> str:
@@ -350,12 +386,12 @@ def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: s
 
 
 def find_duplicates(deck_name: str, language_pair: str, pairs: list[tuple[str, str]]) -> list[dict | None]:
-    notes = anki_request("findNotes", {"query": f'deck:"{deck_name.replace(chr(34), chr(92) + chr(34))}"'})
+    notes = anki_request("findNotes", {"query": f'deck:"{anki_quote(deck_name)}"'})
     if not isinstance(notes, list):
         raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid note search result.")
     if not notes:
         return [None] * len(pairs)
-    infos = anki_request("notesInfo", {"notes": notes})
+    infos = anki_request("notesInfo", {"notes": notes}, timeout=30.0)
     if not isinstance(infos, list):
         raise HTTPException(status_code=502, detail="AnkiConnect returned invalid note details.")
     available = {"english", "french"}
@@ -400,6 +436,17 @@ def entry_payload(row: sqlite3.Row) -> dict:
     }
 
 
+def duplicate_columns(duplicate: dict | None) -> tuple[int, int | None, str]:
+    """Maps a find_duplicates result to (duplicate, duplicate_note_id, duplicate_note_fields)."""
+    duplicate_obj = duplicate if isinstance(duplicate, dict) else {}
+    ambiguous = bool(duplicate_obj.get("ambiguous"))
+    return (
+        int(bool(duplicate)),
+        None if ambiguous or duplicate is None else duplicate_obj.get("note_id"),
+        json.dumps(duplicate_obj.get("fields", {"ambiguous_matches": duplicate_obj.get("matches", [])})),
+    )
+
+
 class DeckCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
@@ -413,25 +460,29 @@ class EntryEdit(BaseModel):
     other: str = Field(min_length=1, max_length=300)
 
 
-def find_managed_note(deck_name: str, stable_id: str) -> int | None:
-    query = f'deck:"{deck_name.replace(chr(34), chr(92) + chr(34))}" WortkartenID:"{stable_id}"'
-    note_ids = anki_request("findNotes", {"query": query})
+def find_managed_notes(deck_name: str, stable_ids: list[str]) -> dict[str, int]:
+    """Returns {stable_id: note_id} for notes this bridge already added, in one query."""
+    if not stable_ids:
+        return {}
+    id_terms = " OR ".join(f'WortkartenID:"{stable_id}"' for stable_id in stable_ids)
+    note_ids = anki_request("findNotes", {"query": f'deck:"{anki_quote(deck_name)}" ({id_terms})'})
     if not isinstance(note_ids, list):
         raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid note search result.")
     if not note_ids:
-        return None
-    infos = anki_request("notesInfo", {"notes": note_ids})
+        return {}
+    infos = anki_request("notesInfo", {"notes": note_ids}, timeout=30.0)
     if not isinstance(infos, list):
         raise HTTPException(status_code=502, detail="AnkiConnect returned invalid note details.")
-    matches = []
+    wanted = set(stable_ids)
+    found: dict[str, int] = {}
     for note in infos:
         field = note.get("fields", {}).get("WortkartenID", {})
         value = field.get("value", "") if isinstance(field, dict) else str(field)
-        if value == stable_id:
-            matches.append(int(note["noteId"]))
-    if len(matches) > 1:
-        raise HTTPException(status_code=409, detail="Multiple Anki notes have this bridge ID. Resolve the duplicate in Anki before retrying.")
-    return matches[0] if matches else None
+        if value in wanted:
+            if value in found:
+                raise HTTPException(status_code=409, detail="Multiple Anki notes have this bridge ID. Resolve the duplicate in Anki before retrying.")
+            found[value] = int(note["noteId"])
+    return found
 
 
 @app.get("/api/status")
@@ -478,7 +529,7 @@ def create_deck(payload: DeckCreate) -> dict:
 
 
 @app.post("/api/scans")
-async def create_scan(
+def create_scan(
     deck_name: str = Form(...),
     language_pair: Literal["en-de", "fr-de"] = Form(...),
     consent: bool = Form(...),
@@ -488,7 +539,7 @@ async def create_scan(
         raise HTTPException(status_code=400, detail="Consent is required before sending a page image to the hosted extraction service.")
     if image.content_type not in {"image/jpeg", "image/png", "image/webp"}:
         raise HTTPException(status_code=415, detail="Choose a JPG, PNG, or WebP photo.")
-    image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
+    image_bytes = image.file.read(MAX_IMAGE_BYTES + 1)
     if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
         raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
     deck_result = anki_request("deckNamesAndIds")
@@ -507,29 +558,42 @@ async def create_scan(
             (batch_id, deck_name, language_pair, created_at, created_at),
         )
         for (german, other), duplicate in zip(pairs, duplicates):
-            ambiguous = isinstance(duplicate, dict) and duplicate.get("ambiguous")
-            duplicate_obj = duplicate if isinstance(duplicate, dict) else {}
             db.execute(
                 """INSERT INTO bridge_entries
                    (id, batch_id, german, other, language_pair, duplicate, duplicate_note_id, duplicate_note_fields, state, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-                (
-                    str(uuid.uuid4()), batch_id, german, other, language_pair,
-                    int(bool(duplicate)), None if ambiguous or duplicate is None else duplicate.get("note_id"),
-                    json.dumps(duplicate_obj.get("fields", {"ambiguous_matches": duplicate_obj.get("matches", [])})), created_at,
-                ),
+                (str(uuid.uuid4()), batch_id, german, other, language_pair, *duplicate_columns(duplicate), created_at),
             )
         entries = [entry_payload(row) for row in db.execute("SELECT * FROM bridge_entries WHERE batch_id = ? ORDER BY rowid", (batch_id,))]
     # Image bytes become unreachable after return; never store or log them.
     return {"id": batch_id, "deck_name": deck_name, "language_pair": language_pair, "entries": entries}
 
 
+# One confirm at a time: a double tap (or phone + PC) must not run two addNotes
+# for the same rows. The second call reconciles via stable IDs instead.
+_confirm_lock = threading.Lock()
+
+
+def record_added(db: sqlite3.Connection, entry_id: str, note_id: int, deck_name: str) -> None:
+    db.execute("UPDATE bridge_entries SET state = 'added', anki_note_id = ? WHERE id = ?", (note_id, entry_id))
+    db.execute(
+        "INSERT OR REPLACE INTO anki_note_mappings (entry_id, note_id, deck_name, stable_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        (entry_id, note_id, deck_name, entry_id, now()),
+    )
+
+
 @app.post("/api/batches/{batch_id}/confirm")
 def confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
+    with _confirm_lock:
+        return _confirm_batch(batch_id, payload)
+
+
+def _confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
     with connection() as db:
         batch = db.execute("SELECT * FROM bridge_batches WHERE id = ?", (batch_id,)).fetchone()
         if not batch:
             raise HTTPException(status_code=404, detail="Preview batch not found.")
+        deck_name = batch["deck_name"]
         selected_ids = list(dict.fromkeys(payload.entry_ids))
         placeholders = ",".join("?" for _ in selected_ids)
         selected = db.execute(
@@ -539,44 +603,52 @@ def confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
         if len(selected) != len(selected_ids):
             raise HTTPException(status_code=400, detail="One or more selected cards do not belong to this preview.")
         deck_result = anki_request("deckNamesAndIds")
-        if not isinstance(deck_result, dict) or batch["deck_name"] not in deck_result:
+        if not isinstance(deck_result, dict) or deck_name not in deck_result:
             raise HTTPException(status_code=404, detail="The selected deck is no longer available in Anki.")
         ensure_note_model()
-        note_inputs = []
-        stable_ids = {}
-        already_added = {}
-        to_add = []
+        results: dict[str, dict] = {}
         # First reconcile stable IDs. This handles a lost addNotes response safely
         # and avoids treating our own earlier successful add as a foreign duplicate.
+        managed = find_managed_notes(deck_name, [row["id"] for row in selected])
+        to_add = []
         for row in selected:
-            existing_id = find_managed_note(batch["deck_name"], row["id"])
-            if existing_id is not None:
-                already_added[row["id"]] = existing_id
+            if row["id"] in managed:
+                record_added(db, row["id"], managed[row["id"]], deck_name)
+                results[row["id"]] = {"id": row["id"], "status": "added", "note_id": managed[row["id"]]}
             elif row["duplicate"]:
-                raise HTTPException(status_code=409, detail="Duplicate cards are skipped. Refresh the preview and remove the duplicate before adding.")
+                results[row["id"]] = {"id": row["id"], "status": "duplicate", "note_id": None}
             else:
                 to_add.append(row)
-        # Close the preview/confirm race for all genuinely new notes.
+        # Close the preview/confirm race: pairs that appeared in Anki since the
+        # preview are flagged and skipped individually; the rest are still added.
         if to_add:
-            duplicates = find_duplicates(
-                batch["deck_name"], batch["language_pair"],
-                [(row["german"], row["other"]) for row in to_add],
-            )
-            if any(duplicates):
-                raise HTTPException(status_code=409, detail="A selected word pair now exists in Anki. Refresh and review the duplicate preview.")
+            duplicates = find_duplicates(deck_name, batch["language_pair"], [(row["german"], row["other"]) for row in to_add])
+            still_new = []
+            for row, duplicate in zip(to_add, duplicates):
+                if duplicate:
+                    db.execute(
+                        "UPDATE bridge_entries SET duplicate = ?, duplicate_note_id = ?, duplicate_note_fields = ? WHERE id = ?",
+                        (*duplicate_columns(duplicate), row["id"]),
+                    )
+                    results[row["id"]] = {"id": row["id"], "status": "duplicate", "note_id": None}
+                else:
+                    still_new.append(row)
+            to_add = still_new
         other_field = LANGUAGE_COLUMNS[batch["language_pair"]]
+        note_inputs = []
         for row in to_add:
-            stable_id = row["id"]
-            stable_ids[stable_id] = stable_id
-            fields = {"German": html.escape(row["german"]), "English": "", "French": "", "LanguagePair": other_field, "WortkartenID": stable_id}
+            fields = {"German": html.escape(row["german"]), "English": "", "French": "", "LanguagePair": other_field, "WortkartenID": row["id"]}
             fields[other_field] = html.escape(row["other"])
             note_inputs.append(
                 {
-                    "deckName": batch["deck_name"],
+                    "deckName": deck_name,
                     "modelName": MODEL_NAME,
                     "fields": fields,
                     "tags": ["wortkarten", batch["language_pair"]],
-                    "options": {"allowDuplicate": False},
+                    # Anki's own check compares only the first field (German), which
+                    # would block homonyms and the same word in en-de and fr-de. The
+                    # bridge's pair-level check above is the duplicate guard.
+                    "options": {"allowDuplicate": True},
                 }
             )
         # Persist intent before addNotes. If the response is lost, stable IDs are
@@ -584,56 +656,59 @@ def confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
         db.execute("UPDATE bridge_batches SET status = 'adding' WHERE id = ?", (batch_id,))
         for row in to_add:
             db.execute("UPDATE bridge_entries SET state = 'adding' WHERE id = ?", (row["id"],))
-        # commit the state before crossing the Anki side-effect boundary
-        for entry_id, note_id in already_added.items():
-            db.execute("UPDATE bridge_entries SET state = 'added', anki_note_id = ? WHERE id = ?", (note_id, entry_id))
-            db.execute(
-                "INSERT OR REPLACE INTO anki_note_mappings (entry_id, note_id, deck_name, stable_id, created_at) VALUES (?, ?, ?, ?, ?)",
-                (entry_id, note_id, batch["deck_name"], entry_id, now()),
-            )
         db.commit()
 
-    results = []
+    added = []
     if note_inputs:
         try:
-            results = anki_request("addNotes", {"notes": note_inputs})
+            added = anki_request("addNotes", {"notes": note_inputs}, timeout=30.0)
+            if not isinstance(added, list) or len(added) != len(to_add):
+                raise HTTPException(status_code=502, detail="AnkiConnect returned an unexpected result for adding cards.")
         except HTTPException:
             # Mark as uncertain. A retry reconciles stable IDs before another add.
             with connection() as db:
                 db.execute("UPDATE bridge_batches SET status = 'uncertain' WHERE id = ?", (batch_id,))
             raise
-        if not isinstance(results, list) or len(results) != len(to_add):
-            raise HTTPException(status_code=502, detail="AnkiConnect returned an unexpected result for adding cards.")
 
     with connection() as db:
-        output_by_id = {row["id"]: {"id": row["id"], "status": "added", "note_id": note_id} for row, note_id in ((row, note_id) for row in selected for note_id in [already_added.get(row["id"])]) if note_id is not None}
-        for row, result in zip(to_add, results):
-            if result is None:
+        for row, note_id in zip(to_add, added):
+            if note_id is None:
                 db.execute("UPDATE bridge_entries SET state = 'failed' WHERE id = ?", (row["id"],))
-                output_by_id[row["id"]] = {"id": row["id"], "status": "duplicate_or_failed", "note_id": None}
-                continue
-            note_id = int(result)
-            db.execute("UPDATE bridge_entries SET state = 'added', anki_note_id = ? WHERE id = ?", (note_id, row["id"]))
-            db.execute(
-                "INSERT OR REPLACE INTO anki_note_mappings (entry_id, note_id, deck_name, stable_id, created_at) VALUES (?, ?, ?, ?, ?)",
-                (row["id"], note_id, batch["deck_name"], stable_ids[row["id"]], now()),
-            )
-            output_by_id[row["id"]] = {"id": row["id"], "status": "added", "note_id": note_id}
+                results[row["id"]] = {"id": row["id"], "status": "duplicate_or_failed", "note_id": None}
+            else:
+                record_added(db, row["id"], int(note_id), deck_name)
+                results[row["id"]] = {"id": row["id"], "status": "added", "note_id": int(note_id)}
         db.execute("UPDATE bridge_batches SET status = 'completed' WHERE id = ?", (batch_id,))
-    return {"batch_id": batch_id, "results": list(output_by_id.values())}
+    return {"batch_id": batch_id, "results": [results[row["id"]] for row in selected]}
 
 
 @app.put("/api/batches/{batch_id}/entries/{entry_id}")
 def edit_preview_entry(batch_id: str, entry_id: str, payload: EntryEdit) -> dict:
+    german, other = payload.german.strip(), payload.other.strip()
+    if not german or not other:
+        raise HTTPException(status_code=422, detail="Both words are required.")
+    with connection() as db:
+        batch = db.execute("SELECT * FROM bridge_batches WHERE id = ?", (batch_id,)).fetchone()
+        row = db.execute(
+            "SELECT * FROM bridge_entries WHERE id = ? AND batch_id = ? AND state = 'pending'", (entry_id, batch_id)
+        ).fetchone()
+    if not batch or not row:
+        raise HTTPException(status_code=404, detail="Editable preview card not found.")
+    try:
+        columns = duplicate_columns(find_duplicates(batch["deck_name"], batch["language_pair"], [(german, other)])[0])
+    except HTTPException:
+        # Anki unreachable: keep the old flag. Confirm re-checks duplicates anyway.
+        columns = (row["duplicate"], row["duplicate_note_id"], row["duplicate_note_fields"])
     with connection() as db:
         result = db.execute(
-            "UPDATE bridge_entries SET german = ?, other = ? WHERE id = ? AND batch_id = ? AND state = 'pending'",
-            (payload.german.strip(), payload.other.strip(), entry_id, batch_id),
+            """UPDATE bridge_entries SET german = ?, other = ?, duplicate = ?, duplicate_note_id = ?, duplicate_note_fields = ?
+               WHERE id = ? AND batch_id = ? AND state = 'pending'""",
+            (german, other, *columns, entry_id, batch_id),
         )
         if not result.rowcount:
             raise HTTPException(status_code=404, detail="Editable preview card not found.")
         row = db.execute("SELECT * FROM bridge_entries WHERE id = ?", (entry_id,)).fetchone()
-        return entry_payload(row)
+    return entry_payload(row)
 
 
 @app.get("/api/batches/{batch_id}")
