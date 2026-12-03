@@ -32,6 +32,28 @@ variable "extraction_model" {
   default     = "gemini-3.5-flash-lite"
 }
 
+variable "thinking_level" {
+  description = "Gemini 3 thinking level for vertex/gemini providers: minimal, low, medium, high, or '' for the model's default (needed for models without thinking levels). Flash-Lite defaults to minimal, which is too little to read page layouts reliably."
+  type        = string
+  default     = "medium"
+
+  validation {
+    condition     = contains(["", "minimal", "low", "medium", "high"], var.thinking_level)
+    error_message = "thinking_level must be one of: '', minimal, low, medium, high."
+  }
+}
+
+variable "media_resolution" {
+  description = "Image resolution the Gemini model reads the photo at (vertex/gemini providers): low, medium, high, or '' for the model's default."
+  type        = string
+  default     = "high"
+
+  validation {
+    condition     = contains(["", "low", "medium", "high"], var.media_resolution)
+    error_message = "media_resolution must be one of: '', low, medium, high."
+  }
+}
+
 variable "model_provider" {
   description = "Model provider: 'vertex' (Vertex AI), 'gemini' (Gemini API key), or 'openai' (any OpenAI-compatible endpoint: DashScope, OpenRouter, vLLM, OpenAI)."
   type        = string

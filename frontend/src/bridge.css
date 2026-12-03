@@ -167,3 +167,7 @@ button.photo:hover { border-color: #8ea48c; background: #f4f7f0; }
 .phone-link small { font-size: 13px; line-height: 1.45; color: var(--muted); }
 .phone-link .mono { color: var(--ink); }
 .phone-qr { flex: none; width: 132px; height: 132px; image-rendering: pixelated; }
+.photo-preparing { border-style: solid; border-color: var(--line); }
+.photo span { text-align: center; padding: 0 16px; }
+.photo-warning { align-items: center; }
+.photo-warning .link-button { min-height: 36px; margin-left: auto; padding: 0 4px; color: inherit; text-decoration: underline; }

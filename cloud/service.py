@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import json
 import logging
 import os
 import re
@@ -36,6 +37,11 @@ MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "vertex" if VERTEX_PROJECT else "ge
 MODEL_BASE_URL = os.getenv("MODEL_BASE_URL", "").rstrip("/")
 MODEL_API_KEY = os.getenv("MODEL_API_KEY", "")
 PROVIDER_TIMEOUT_MS = int(os.getenv("PROVIDER_TIMEOUT_SECONDS", "90")) * 1000
+# Gemini 3 settings (vertex/gemini providers only). Flash-Lite defaults to MINIMAL
+# thinking, which is too little for reading page layouts. An empty value leaves
+# the model's default, e.g. for older models that do not accept thinking_level.
+THINKING_LEVEL = os.getenv("THINKING_LEVEL", "medium").strip().upper()
+MEDIA_RESOLUTION = os.getenv("MEDIA_RESOLUTION", "high").strip().upper()
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_TSV_BYTES = 1024 * 1024
 # Multipart overhead on top of the image; larger declared bodies are refused unread.
@@ -166,32 +172,76 @@ def whoami(request: Request) -> dict:
     return {"install": request.state.install}
 
 
+def card_keys(card_type: str, language_pair: str) -> tuple[str, str]:
+    """The JSON keys the model fills for each card. Named keys (instead of a
+    positional front/back) keep the model from swapping the two sides."""
+    if card_type == "qa":
+        return ("question", "answer")
+    return ("german", LANGUAGE_COLUMNS[language_pair].lower())
+
+
+def card_schema(card_type: str, language_pair: str) -> dict:
+    first, second = card_keys(card_type, language_pair)
+    return {
+        "type": "object",
+        "properties": {
+            "cards": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {first: {"type": "string"}, second: {"type": "string"}},
+                    "required": [first, second],
+                },
+            }
+        },
+        "required": ["cards"],
+    }
+
+
 def build_prompt(card_type: str, language_pair: str) -> str:
+    first, second = card_keys(card_type, language_pair)
+    output = (
+        "Respond with ONLY a JSON object, no prose and no markdown fences, of the form\n"
+        f'{{"cards": [{{"{first}": "...", "{second}": "..."}}, ...]}}\n'
+        "List the cards in the reading order of the page. Every value must be non-empty, "
+        f"on one line, and at most {MAX_CELL_CHARS[card_type]} characters. "
+        'If the page has nothing to extract, return {"cards": []}.\n'
+    )
     if card_type == "qa":
         return (
             "You are creating study flashcards from a photographed textbook page.\n"
-            "Respond with ONLY a tab-separated table, no prose and no markdown fences.\n"
-            "The first row must be exactly the header: Front\\tBack\n"
-            "Every following row must be exactly two cells: <question>\\t<answer>\n"
-            "Make one card for each important fact, definition, concept, date, name, or cause and effect "
-            "that the page actually states. Ask a clear, specific question that can be understood without "
-            "seeing the page, and give a concise answer (a few words or one short sentence). "
-            "Use only information from the page, never outside knowledge. "
-            "Write the cards in the same language as the page. "
-            "Skip page headers, page numbers, captions without content, and exercise instructions. "
-            "Make at most 25 cards. Never put a tab or a line break inside a cell. "
-            "Each cell must be non-empty and at most 500 characters."
+            + output
+            + "Rules:\n"
+            "- Make one card for each important fact, definition, concept, date, name, or cause and effect "
+            "that the page actually states. Cover the whole page, including text in boxes, tables and "
+            "diagrams; on a dense page that means many cards.\n"
+            "- Ask a clear, specific question that can be understood without seeing the page, and give a "
+            "concise answer (a few words or one short sentence).\n"
+            "- Do not make two cards that ask for the same fact.\n"
+            "- Use only information from the page, never outside knowledge.\n"
+            "- Write the cards in the same language as the page.\n"
+            "- Skip page headers, page numbers, captions without content, and exercise instructions."
         )
-    column = LANGUAGE_COLUMNS[language_pair]
+    language = LANGUAGE_COLUMNS[language_pair]
     return (
-        "You are extracting vocabulary from a photographed workbook page.\n"
-        "Respond with ONLY a tab-separated table, no prose and no markdown fences.\n"
-        f"The first row must be exactly the header: German\\t{column}\n"
-        "Every following row must be exactly two cells: <german term>\\t<"
-        f"{column.lower()} translation>\n"
-        "Transcribe exactly what is written on the page. Skip page headers, page numbers, "
-        "example sentences, and anything that is not a vocabulary entry. "
-        "Each cell must be non-empty and at most 300 characters."
+        "You are extracting vocabulary from a photographed page of a German school's vocabulary list "
+        f"or workbook for learning {language}.\n"
+        + output
+        + "Rules:\n"
+        f'- "{first}" always holds the German side and "{second}" the {language} side, whatever order '
+        f"the page prints them in. Many books print the {language} word first and German second.\n"
+        "- Copy each word exactly as printed: spelling, accents, umlauts, ß, and capitalization. Do not "
+        "translate, correct, or complete anything yourself. If one side of an entry is missing on the "
+        "page, skip the entry.\n"
+        "- Keep what belongs to the word: German articles and plural endings (der Hund, -e), the English "
+        '"to" of verbs, irregular verb forms (go, went, gone), gender markers (m./f.), and abbreviations '
+        "such as sb./sth. or jdn./etw.\n"
+        "- If one word has several translations, keep them in one card separated by \"; \".\n"
+        "- An entry that wraps onto a second line is one card. If the page has several columns or blocks "
+        "of entries, or the photo shows two pages, read every one of them completely.\n"
+        "- Leave out phonetic transcriptions, headings, unit and page numbers, example sentences, exercise "
+        "instructions, and anything handwritten (notes or answers a student added).\n"
+        "- If a word is cut off at the edge of the photo or unreadable, skip it rather than guess."
     )
 
 
@@ -217,7 +267,23 @@ def resolve_provider() -> str:
     return provider
 
 
-def call_provider(image: bytes, content_type: str, prompt: str) -> str:
+def gemini_config(schema: dict | None):
+    """Generation config for Gemini 3. No temperature: Gemini 3 is tuned for the
+    default, and 3.5+ models ignore (later reject) a custom one."""
+    from google.genai import types
+
+    options: dict = {}
+    if schema is not None:
+        options["response_mime_type"] = "application/json"
+        options["response_json_schema"] = schema
+    if THINKING_LEVEL:
+        options["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING_LEVEL)
+    if MEDIA_RESOLUTION:
+        options["media_resolution"] = f"MEDIA_RESOLUTION_{MEDIA_RESOLUTION}"
+    return types.GenerateContentConfig(**options)
+
+
+def call_provider(image: bytes, content_type: str, prompt: str, schema: dict | None = None) -> str:
     provider = resolve_provider()
     if provider == "openai":
         return call_openai_compatible(image, content_type, prompt)
@@ -228,7 +294,7 @@ def call_provider(image: bytes, content_type: str, prompt: str) -> str:
         response = client.models.generate_content(
             model=MODEL,
             contents=[types.Part.from_bytes(data=image, mime_type=content_type), prompt],
-            config=types.GenerateContentConfig(temperature=0.0, response_mime_type="text/plain"),
+            config=gemini_config(schema),
         )
     except Exception as exc:
         logger.warning("provider call failed: %r", exc)
@@ -322,6 +388,58 @@ def sanitize_tsv(text: str, columns: tuple[str, str], max_cell: int = 300) -> tu
     return tsv, dropped
 
 
+def parse_json_cards(text: str, keys: tuple[str, str]) -> list[dict] | None:
+    """The card objects in a JSON model response, or None when the response is
+    not JSON at all (an OpenAI-compatible model that answered in TSV).
+    A response cut off mid-way (output token limit) keeps its complete cards."""
+    cleaned = text.strip()
+    fenced = re.fullmatch(r"```[a-zA-Z0-9_-]*\s*\n(.*?)\n?```", cleaned, flags=re.DOTALL)
+    if fenced:
+        cleaned = fenced.group(1).strip()
+    if not cleaned.startswith(("{", "[")):
+        return None
+    try:
+        data = json.loads(cleaned)
+    except ValueError:
+        decoder = json.JSONDecoder()
+        cards: list[dict] = []
+        position = cleaned.find("{", 1)
+        while position != -1:
+            try:
+                value, end = decoder.raw_decode(cleaned, position)
+            except ValueError:
+                position = cleaned.find("{", position + 1)
+                continue
+            if isinstance(value, dict) and any(key in value for key in keys):
+                cards.append(value)
+            position = cleaned.find("{", end)
+        logger.warning("model returned invalid JSON; salvaged %d complete cards", len(cards))
+        return cards
+    if isinstance(data, dict):
+        data = data.get("cards")
+    if not isinstance(data, list):
+        return []
+    return [card for card in data if isinstance(card, dict)]
+
+
+def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[str, int]:
+    """Turns the model's JSON cards (or a TSV answer) into the contract's TSV."""
+    columns = card_columns(card_type, language_pair)
+    max_cell = MAX_CELL_CHARS[card_type]
+    cards = parse_json_cards(text, card_keys(card_type, language_pair))
+    if cards is None:
+        return sanitize_tsv(text, columns, max_cell)
+
+    def cell(value) -> str:
+        # JSON strings may hold tabs or line breaks, which TSV cells cannot.
+        return " ".join(value.split()) if isinstance(value, str) else ""
+
+    first, second = card_keys(card_type, language_pair)
+    # A card with an empty side becomes a one-cell line, which sanitize_tsv counts as dropped.
+    lines = [cell(card.get(first)) + "\t" + cell(card.get(second)) for card in cards]
+    return sanitize_tsv("\n".join(lines), columns, max_cell)
+
+
 @app.post("/", include_in_schema=False)
 @app.post("/extract")
 def extract(
@@ -347,8 +465,10 @@ def extract(
         raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
     started = time.monotonic()
     try:
-        raw = call_provider(image_bytes, image.content_type, build_prompt(card_type, language_pair))
-        tsv, dropped = sanitize_tsv(raw, card_columns(card_type, language_pair), MAX_CELL_CHARS[card_type])
+        raw = call_provider(
+            image_bytes, image.content_type, build_prompt(card_type, language_pair), card_schema(card_type, language_pair)
+        )
+        tsv, dropped = model_output_to_tsv(raw, card_type, language_pair)
     except HTTPException:
         raise
     except Exception as exc:
