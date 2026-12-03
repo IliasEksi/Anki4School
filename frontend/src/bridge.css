@@ -149,6 +149,9 @@ button.photo:hover { border-color: #8ea48c; background: #f4f7f0; }
 .info-row small { font-size: 13px; line-height: 1.45; color: var(--muted); }
 
 .spin { animation: turn 1s linear infinite; }
+/* Shown only while the first status check is slow, so a fast answer doesn't flash a spinner. */
+.loading { flex: 1; display: grid; place-items: center; color: var(--green); opacity: 0; animation: appear .2s ease-out .3s forwards; }
+@keyframes appear { to { opacity: 1; } }
 @keyframes turn { to { transform: rotate(360deg); } }
 
 /* Wider screens: put the two terms side by side. */
