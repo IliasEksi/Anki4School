@@ -36,15 +36,33 @@ def test_health_needs_no_auth(client):
 def test_extract_returns_sanitized_tsv(client, monkeypatch):
     seen = {}
 
-    def fake_provider(image, content_type, language_pair):
-        seen.update(image=image, content_type=content_type, language_pair=language_pair)
+    def fake_provider(image, content_type, prompt):
+        seen.update(image=image, content_type=content_type, prompt=prompt)
         return "```tsv\nGerman\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n```\n"
 
     monkeypatch.setattr(service, "call_provider", fake_provider)
+    # No card_type field, as sent by bridges that predate it: a vocabulary request.
     response = post_scan(client)
     assert response.status_code == 200
     assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0}
-    assert seen == {"image": b"fake image bytes", "content_type": "image/png", "language_pair": "en-de"}
+    assert seen == {"image": b"fake image bytes", "content_type": "image/png", "prompt": service.build_prompt("vocabulary", "en-de")}
+
+
+def test_extract_qa_cards_from_a_textbook_page(client, monkeypatch):
+    seen = {}
+
+    def fake_provider(image, content_type, prompt):
+        seen["prompt"] = prompt
+        return "Front\tBack\nWas ist Photosynthese?\tUmwandlung von Licht in chemische Energie\nWer?\t" + "x" * 501 + "\n"
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    response = post_scan(client, data={"card_type": "qa", "format": "tsv"})
+    assert response.status_code == 200
+    assert response.json() == {"tsv": "Front\tBack\nWas ist Photosynthese?\tUmwandlung von Licht in chemische Energie\n", "rows_dropped": 1}
+    assert seen["prompt"] == service.build_prompt("qa", "")
+    assert "header: Front\\tBack" in seen["prompt"] and "same language as the page" in seen["prompt"]
+    # language_pair is ignored for qa.
+    assert post_scan(client, data={"card_type": "qa", "language_pair": "de-es", "format": "tsv"}).status_code == 200
 
 
 def test_extract_adds_missing_header_and_normalizes_crlf(client, monkeypatch):
@@ -79,6 +97,8 @@ def test_extract_rejects_bad_inputs(client, monkeypatch):
     monkeypatch.setattr(service, "call_provider", fake_provider)
     assert post_scan(client, data={"language_pair": "en-de", "format": "csv"}).status_code == 422
     assert post_scan(client, data={"language_pair": "de-es", "format": "tsv"}).status_code == 422
+    assert post_scan(client, data={"card_type": "vocabulary", "format": "tsv"}).status_code == 422
+    assert post_scan(client, data={"card_type": "cloze", "format": "tsv"}).status_code == 422
     assert post_scan(client, files={"image": ("page.txt", b"text", "text/plain")}).status_code == 415
     assert post_scan(client, files={"image": ("big.png", b"x" * (service.MAX_IMAGE_BYTES + 1), "image/png")}).status_code == 413
     assert called == []
@@ -95,7 +115,13 @@ def test_extract_maps_provider_failures_to_502(client, monkeypatch):
 
 def test_sanitize_tsv_keeps_valid_rows_and_drops_junk():
     raw = "German\tEnglish\nder Baum\tthe tree\nbad row with three\tcells\there\n\t\nzu lang\t" + "x" * 301 + "\n"
-    assert service.sanitize_tsv(raw, "en-de") == ("German\tEnglish\nder Baum\tthe tree\n", 2)
+    assert service.sanitize_tsv(raw, ("German", "English")) == ("German\tEnglish\nder Baum\tthe tree\n", 2)
+
+
+def test_sanitize_tsv_for_qa_uses_front_back_and_longer_cells():
+    answer = "y" * 500
+    raw = "front\tback\nQ1?\t" + answer + "\nQ2?\t" + "z" * 501 + "\n"
+    assert service.sanitize_tsv(raw, ("Front", "Back"), 500) == ("Front\tBack\nQ1?\t" + answer + "\n", 1)
 
 
 def test_extract_reports_dropped_rows(client, monkeypatch):
@@ -224,13 +250,14 @@ def test_openai_provider_calls_compatible_endpoint(monkeypatch):
 
     _openai_setup(monkeypatch)
     monkeypatch.setattr(service.httpx, "post", fake_post)
-    tsv, dropped = service.sanitize_tsv(service.call_provider(b"image bytes", "image/png", "en-de"), "en-de")
+    tsv, dropped = service.sanitize_tsv(service.call_provider(b"image bytes", "image/png", "the prompt"), ("German", "English"))
     assert tsv == "German\tEnglish\nder Baum\tthe tree\n"
     assert dropped == 0
     assert captured["url"] == "https://dashscope.example/compatible-mode/v1/chat/completions"
     assert captured["headers"] == {"Authorization": "Bearer provider-key"}
     assert captured["json"]["model"] == "qwen3-vl-plus"
     assert captured["json"]["temperature"] == 0.0
+    assert captured["json"]["messages"][0]["content"][0] == {"type": "text", "text": "the prompt"}
     assert captured["json"]["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
 
 
