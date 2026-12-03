@@ -110,6 +110,9 @@ export default function BridgeApp() {
   const [batch, setBatch] = useState<Batch | null>(null);
   const [includeIds, setIncludeIds] = useState<string[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
+  // False until the first status check answers, so the page doesn't flash the
+  // scan screen before switching to setup.
+  const [loaded, setLoaded] = useState(false);
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -168,7 +171,7 @@ export default function BridgeApp() {
         if (fetchedStatus?.anki === 'connected') setError(message(decksResult.reason));
         setDecks([]);
       }
-    } finally { setRefreshing(false); }
+    } finally { setRefreshing(false); setLoaded(true); }
   }
 
   function chooseFile(value?: File) {
@@ -411,7 +414,7 @@ export default function BridgeApp() {
       <span className="brand"><BookOpen size={20}/> wortkarten</span>
       <div className="topbar-actions">
         <button className={`status ${status === null ? '' : ankiConnected ? 'is-ok' : 'is-off'}`} onClick={() => void refresh()} disabled={refreshing} title="Check connection and reload decks">
-          <span className="status-dot"/>{status === null ? 'Bridge offline' : ankiConnected ? 'Anki' : 'Anki offline'}
+          <span className="status-dot"/>{!loaded ? 'Connecting…' : status === null ? 'Bridge offline' : ankiConnected ? 'Anki' : 'Anki offline'}
           <RefreshCw size={14} className={refreshing ? 'spin' : ''}/>
         </button>
         {ON_PC && status?.configured && <button className="icon-button" aria-label="Settings" title="Settings" onClick={() => setShowSettings((open) => !open)}><Settings size={20}/></button>}
@@ -419,7 +422,9 @@ export default function BridgeApp() {
     </header>
 
     <main className="content">
-      {showSetup && status
+      {!loaded
+        ? <div className="loading" aria-label="Connecting to the bridge"><LoaderCircle size={28} className="spin"/></div>
+        : showSetup && status
         ? <SetupCard settings={status} request={request} onChanged={refresh} onClose={needsSetup ? undefined : () => setShowSettings(false)}/>
         : needsSetup
           ? <section className="panel"><h1>Finish setup on the PC</h1><p className="muted">This bridge isn't connected to the extraction service yet. Open it on the PC and enter the access code there, then tap refresh.</p></section>
