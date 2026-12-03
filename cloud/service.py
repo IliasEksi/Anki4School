@@ -44,6 +44,17 @@ EXTRACT_PATHS = {"/", "/extract"}
 UNAUTHENTICATED = "unauthenticated"
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
+# vocabulary: German <-> English/French word pairs from a vocabulary list.
+# qa: question -> answer study cards from an ordinary textbook page.
+CARD_TYPES = ("vocabulary", "qa")
+MAX_CELL_CHARS = {"vocabulary": 300, "qa": 500}
+
+
+def card_columns(card_type: str, language_pair: str) -> tuple[str, str]:
+    """The TSV header for a request; language_pair matters only for vocabulary."""
+    if card_type == "qa":
+        return ("Front", "Back")
+    return ("German", LANGUAGE_COLUMNS[language_pair])
 
 app = FastAPI(title="Wortkarten extraction service", version="0.1.0")
 
@@ -155,7 +166,22 @@ def whoami(request: Request) -> dict:
     return {"install": request.state.install}
 
 
-def build_prompt(language_pair: str) -> str:
+def build_prompt(card_type: str, language_pair: str) -> str:
+    if card_type == "qa":
+        return (
+            "You are creating study flashcards from a photographed textbook page.\n"
+            "Respond with ONLY a tab-separated table, no prose and no markdown fences.\n"
+            "The first row must be exactly the header: Front\\tBack\n"
+            "Every following row must be exactly two cells: <question>\\t<answer>\n"
+            "Make one card for each important fact, definition, concept, date, name, or cause and effect "
+            "that the page actually states. Ask a clear, specific question that can be understood without "
+            "seeing the page, and give a concise answer (a few words or one short sentence). "
+            "Use only information from the page, never outside knowledge. "
+            "Write the cards in the same language as the page. "
+            "Skip page headers, page numbers, captions without content, and exercise instructions. "
+            "Make at most 25 cards. Never put a tab or a line break inside a cell. "
+            "Each cell must be non-empty and at most 500 characters."
+        )
     column = LANGUAGE_COLUMNS[language_pair]
     return (
         "You are extracting vocabulary from a photographed workbook page.\n"
@@ -191,17 +217,17 @@ def resolve_provider() -> str:
     return provider
 
 
-def call_provider(image: bytes, content_type: str, language_pair: str) -> str:
+def call_provider(image: bytes, content_type: str, prompt: str) -> str:
     provider = resolve_provider()
     if provider == "openai":
-        return call_openai_compatible(image, content_type, language_pair)
+        return call_openai_compatible(image, content_type, prompt)
     client = get_provider_client(provider)
     from google.genai import types
 
     try:
         response = client.models.generate_content(
             model=MODEL,
-            contents=[types.Part.from_bytes(data=image, mime_type=content_type), build_prompt(language_pair)],
+            contents=[types.Part.from_bytes(data=image, mime_type=content_type), prompt],
             config=types.GenerateContentConfig(temperature=0.0, response_mime_type="text/plain"),
         )
     except Exception as exc:
@@ -213,7 +239,7 @@ def call_provider(image: bytes, content_type: str, language_pair: str) -> str:
     return text
 
 
-def call_openai_compatible(image: bytes, content_type: str, language_pair: str) -> str:
+def call_openai_compatible(image: bytes, content_type: str, prompt: str) -> str:
     """Calls any OpenAI-compatible /chat/completions endpoint (DashScope/Qwen,
     OpenRouter, vLLM, OpenAI, ...) with the image inlined as a data URI."""
     data_uri = f"data:{content_type};base64,{base64.b64encode(image).decode('ascii')}"
@@ -224,7 +250,7 @@ def call_openai_compatible(image: bytes, content_type: str, language_pair: str) 
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": build_prompt(language_pair)},
+                    {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": data_uri}},
                 ],
             }
@@ -270,8 +296,7 @@ def get_provider_client(provider: str):
     return _provider_client
 
 
-def sanitize_tsv(text: str, language_pair: str) -> tuple[str, int]:
-    column = LANGUAGE_COLUMNS[language_pair]
+def sanitize_tsv(text: str, columns: tuple[str, str], max_cell: int = 300) -> tuple[str, int]:
     cleaned = text.strip()
     fenced = re.fullmatch(r"```[a-zA-Z0-9_-]*\s*\n(.*)\n?```", cleaned, flags=re.DOTALL)
     if fenced:
@@ -279,19 +304,19 @@ def sanitize_tsv(text: str, language_pair: str) -> tuple[str, int]:
     lines = [line for line in cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
     if lines:
         header = [cell.strip().lstrip("\ufeff").casefold() for cell in lines[0].split("\t")]
-        if header == ["german", column.casefold()]:
+        if header == [column.casefold() for column in columns]:
             lines = lines[1:]
     rows = []
     dropped = 0
     for line in lines:
         cells = [cell.strip() for cell in line.split("\t")]
-        if len(cells) == 2 and cells[0] and cells[1] and len(cells[0]) <= 300 and len(cells[1]) <= 300:
+        if len(cells) == 2 and cells[0] and cells[1] and len(cells[0]) <= max_cell and len(cells[1]) <= max_cell:
             rows.append(cells[0] + "\t" + cells[1])
         else:
             dropped += 1
     if not rows:
-        raise HTTPException(status_code=502, detail="The model returned no usable vocabulary rows.")
-    tsv = "German\t" + column + "\n" + "\n".join(rows) + "\n"
+        raise HTTPException(status_code=502, detail="The model returned no usable card rows.")
+    tsv = "\t".join(columns) + "\n" + "\n".join(rows) + "\n"
     if len(tsv.encode("utf-8")) > MAX_TSV_BYTES:
         raise HTTPException(status_code=502, detail="The model response exceeded the TSV size limit.")
     return tsv, dropped
@@ -299,12 +324,21 @@ def sanitize_tsv(text: str, language_pair: str) -> tuple[str, int]:
 
 @app.post("/", include_in_schema=False)
 @app.post("/extract")
-def extract(request: Request, image: UploadFile = File(...), language_pair: str = Form(...), format: str = Form(...)) -> dict:
+def extract(
+    request: Request,
+    image: UploadFile = File(...),
+    format: str = Form(...),
+    card_type: str = Form("vocabulary"),
+    language_pair: str = Form(""),
+) -> dict:
     # Auth, body size, and rate limit are enforced by guard_extract. This is a
     # plain def so the blocking provider call runs in the thread pool.
+    # card_type defaults to vocabulary so bridges that predate it keep working.
     if format != "tsv":
         raise HTTPException(status_code=422, detail="Only format=tsv is supported.")
-    if language_pair not in LANGUAGE_COLUMNS:
+    if card_type not in CARD_TYPES:
+        raise HTTPException(status_code=422, detail="card_type must be 'vocabulary' or 'qa'.")
+    if card_type == "vocabulary" and language_pair not in LANGUAGE_COLUMNS:
         raise HTTPException(status_code=422, detail="language_pair must be 'en-de' or 'fr-de'.")
     if image.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=415, detail="image must be image/jpeg, image/png, or image/webp.")
@@ -313,14 +347,14 @@ def extract(request: Request, image: UploadFile = File(...), language_pair: str 
         raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
     started = time.monotonic()
     try:
-        raw = call_provider(image_bytes, image.content_type, language_pair)
-        tsv, dropped = sanitize_tsv(raw, language_pair)
+        raw = call_provider(image_bytes, image.content_type, build_prompt(card_type, language_pair))
+        tsv, dropped = sanitize_tsv(raw, card_columns(card_type, language_pair), MAX_CELL_CHARS[card_type])
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
     logger.info(
-        "extract ok install=%s language_pair=%s image_bytes=%d rows=%d dropped=%d seconds=%.1f",
-        request.state.install, language_pair, len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
+        "extract ok install=%s card_type=%s language_pair=%s image_bytes=%d rows=%d dropped=%d seconds=%.1f",
+        request.state.install, card_type, language_pair or "-", len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
     )
     return {"tsv": tsv, "rows_dropped": dropped}

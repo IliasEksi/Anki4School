@@ -3,18 +3,23 @@ import { ArrowLeft, BookOpen, Camera, Check, ChevronDown, CircleAlert, ImageUp, 
 
 type Deck = { id: number; name: string };
 type Pair = 'en-de' | 'fr-de';
+// vocabulary: word pairs from a vocabulary list. qa: question/answer cards from
+// a textbook page; for those, an entry's german/other are the question/answer.
+type CardType = 'vocabulary' | 'qa';
+// One switch on the scan screen covers both the card type and the language pair.
+type Mode = Pair | 'qa';
 type Entry = {
   id: string;
   german: string;
   other: string;
-  language_pair: Pair;
+  language_pair: Pair | '';
   duplicate: boolean;
   duplicate_note_id: number | null;
   duplicate_note_fields: Record<string, string>;
   state: 'pending' | 'adding' | 'added' | 'failed' | 'duplicate_or_failed';
 };
 type ConfirmResult = { id: string; status: 'added' | 'duplicate' | 'duplicate_or_failed'; note_id: number | null };
-type Batch = { id: string; deck_name: string; language_pair: Pair; entries: Entry[] };
+type Batch = { id: string; deck_name: string; card_type: CardType; language_pair: Pair | ''; entries: Entry[] };
 type BridgeSettings = { configured: boolean; service_host: string; install_name: string; lan_access: boolean; token_storage: '' | 'keyring' | 'file' };
 type Status = BridgeSettings & { anki: 'connected' | 'unavailable'; anki_error: string | null; anki_version: number | null; bridge_hosts: string[]; bridge_port: number };
 type RequestFn = (path: string, init?: RequestInit) => Promise<Response>;
@@ -25,6 +30,12 @@ const ON_PC = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostn
 const pairName = (pair: string) => pair === 'fr-de' ? 'French' : 'English';
 const DECK_KEY = 'wortkarten-deck-name';
 const PAIR_KEY = 'wortkarten-language-pair';
+const CARD_TYPE_KEY = 'wortkarten-card-type';
+const MODES: { mode: Mode; label: string; detail: string }[] = [
+  { mode: 'en-de', label: 'English', detail: '↔ German' },
+  { mode: 'fr-de', label: 'French', detail: '↔ German' },
+  { mode: 'qa', label: 'Textbook', detail: 'Q&A cards' },
+];
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
@@ -91,7 +102,9 @@ function SetupCard({ settings, request, onChanged, onClose }: { settings: Status
 export default function BridgeApp() {
   const [decks, setDecks] = useState<Deck[]>([]);
   const [deckName, setDeckName] = useState('');
+  const [cardType, setCardType] = useState<CardType>(() => stored(CARD_TYPE_KEY) === 'qa' ? 'qa' : 'vocabulary');
   const [languagePair, setLanguagePair] = useState<Pair>(() => stored(PAIR_KEY) === 'fr-de' ? 'fr-de' : 'en-de');
+  const mode: Mode = cardType === 'qa' ? 'qa' : languagePair;
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
   const [batch, setBatch] = useState<Batch | null>(null);
@@ -169,8 +182,10 @@ export default function BridgeApp() {
     setDeckName(name); store(DECK_KEY, name);
   }
 
-  function choosePair(pair: Pair) {
-    setLanguagePair(pair); store(PAIR_KEY, pair);
+  function chooseMode(next: Mode) {
+    const nextType: CardType = next === 'qa' ? 'qa' : 'vocabulary';
+    setCardType(nextType); store(CARD_TYPE_KEY, nextType);
+    if (next !== 'qa') { setLanguagePair(next); store(PAIR_KEY, next); }
   }
 
   async function createDeck() {
@@ -189,7 +204,8 @@ export default function BridgeApp() {
     if (!file || !deckName || !consent) return;
     setBusy(true); setError(''); setNotice(''); setBatch(null); setIncludeIds([]);
     const form = new FormData();
-    form.append('image', file); form.append('deck_name', deckName); form.append('language_pair', languagePair); form.append('consent', 'true');
+    form.append('image', file); form.append('deck_name', deckName); form.append('card_type', cardType); form.append('consent', 'true');
+    if (cardType === 'vocabulary') form.append('language_pair', languagePair);
     try {
       const response = await request('/api/scans', { method: 'POST', body: form });
       const found: Batch = await response.json();
@@ -296,8 +312,8 @@ export default function BridgeApp() {
           </div>}
 
       <div className="settings-grid">
-        <div className="segmented" role="radiogroup" aria-label="Vocabulary languages">
-          {(['en-de', 'fr-de'] as Pair[]).map((pair) => <button key={pair} role="radio" aria-checked={languagePair === pair} className={languagePair === pair ? 'is-active' : ''} onClick={() => choosePair(pair)} disabled={busy}>{pair === 'en-de' ? 'English' : 'French'} ↔ German</button>)}
+        <div className="segmented" role="radiogroup" aria-label="What's on the page?">
+          {MODES.map((option) => <button key={option.mode} role="radio" aria-label={`${option.label} ${option.detail}`} aria-checked={mode === option.mode} className={mode === option.mode ? 'is-active' : ''} onClick={() => chooseMode(option.mode)} disabled={busy}><b>{option.label}</b><small>{option.detail}</small></button>)}
         </div>
 
         {createDeckMode
@@ -327,7 +343,7 @@ export default function BridgeApp() {
       {banner}
 
       <button className="button-primary" onClick={() => void scanPage()} disabled={!canScan || busy}>
-        {busy ? <><LoaderCircle size={20} className="spin"/> Reading the page…</> : <><ScanLine size={20}/> Find words</>}
+        {busy ? <><LoaderCircle size={20} className="spin"/> Reading the page…</> : <><ScanLine size={20}/> {cardType === 'qa' ? 'Make cards' : 'Find words'}</>}
       </button>
 
       {ON_PC && status?.lan_access && urls.length > 0 && <p className="muted small center">On your phone: <span className="mono">{urls[0]}</span></p>}
@@ -335,14 +351,17 @@ export default function BridgeApp() {
   }
 
   function reviewView(current: Batch) {
+    const qa = current.card_type === 'qa';
     const other = pairName(current.language_pair);
+    const noun = qa ? 'card' : 'word';
+    const labels = qa ? ['Question', 'Answer'] : ['German', other];
     const done = addedCount > 0 && selectedCount === 0;
     return <section className="review">
       <div className="review-head">
         <button className="icon-button" onClick={() => chooseFile()} disabled={adding} aria-label="Back to scanning"><ArrowLeft size={22}/></button>
         <div>
-          <h1>{plural(current.entries.length, 'word')} found</h1>
-          <small>{current.deck_name} · {other} ↔ German{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}</small>
+          <h1>{plural(current.entries.length, noun)} found</h1>
+          <small>{current.deck_name} · {qa ? 'Textbook page' : `${other} ↔ German`}{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}</small>
         </div>
       </div>
 
@@ -352,25 +371,29 @@ export default function BridgeApp() {
               const locked = entry.duplicate || entry.state !== 'pending';
               const tag = entry.state === 'added' ? 'Added' : entry.state === 'failed' ? 'Not added' : entry.duplicate ? 'In deck' : '';
               return <li key={entry.id} className={`word ${locked ? 'is-locked' : ''} ${entry.state === 'added' ? 'is-added' : ''} ${entry.state === 'failed' ? 'is-failed' : ''}`}>
-                <label className="word-check" title={entry.duplicate ? 'Already in this deck; not added' : 'Include this word'}>
+                <label className="word-check" title={entry.duplicate ? 'Already in this deck; not added' : `Include this ${noun}`}>
                   <input type="checkbox" checked={includeIds.includes(entry.id)} disabled={locked} onChange={() => toggleEntry(entry)} aria-label={`Include ${entry.german}`}/>
                   <span className="checkmark">{entry.state === 'added' ? <Check size={16}/> : includeIds.includes(entry.id) && <Check size={16}/>}</span>
                 </label>
-                <div className="word-terms">
-                  <input value={entry.german} readOnly={entry.state !== 'pending'} onChange={(event) => updateEntry(entry.id, 'german', event.target.value)} onBlur={() => void saveEdit(entry)} aria-label="German" placeholder="German"/>
-                  <input value={entry.other} readOnly={entry.state !== 'pending'} onChange={(event) => updateEntry(entry.id, 'other', event.target.value)} onBlur={() => void saveEdit(entry)} aria-label={other} placeholder={other}/>
+                <div className={`word-terms ${qa ? 'is-qa' : ''}`}>
+                  {(['german', 'other'] as const).map((field, index) => {
+                    const props = { value: entry[field], readOnly: entry.state !== 'pending', onBlur: () => void saveEdit(entry), 'aria-label': labels[index], placeholder: labels[index] };
+                    return qa
+                      ? <textarea key={field} {...props} rows={1} maxLength={500} onChange={(event) => updateEntry(entry.id, field, event.target.value)}/>
+                      : <input key={field} {...props} maxLength={300} onChange={(event) => updateEntry(entry.id, field, event.target.value)}/>;
+                  })}
                 </div>
                 {tag && <span className="word-tag">{tag}</span>}
               </li>;
             })}
           </ul>
-        : <p className="empty">No words were found. Try a sharper, well-lit photo.</p>}
+        : <p className="empty">Nothing was found. Try a sharper, well-lit photo.</p>}
 
       <div className="action-bar">
         {banner}
         {confirming
           ? <div className="confirm">
-              <p>Add {plural(selectedCount, 'note')} ({selectedCount * 2} cards) to “{current.deck_name}”? Existing cards stay untouched.</p>
+              <p>Add {plural(selectedCount, 'note')} ({plural(selectedCount * (qa ? 1 : 2), 'card')}) to “{current.deck_name}”? Existing cards stay untouched.</p>
               <div className="confirm-buttons">
                 <button className="button-secondary" onClick={() => setConfirming(false)} disabled={adding}>Cancel</button>
                 <button className="button-primary" onClick={() => void confirmAdd()} disabled={adding}>{adding ? <><LoaderCircle size={20} className="spin"/> Adding…</> : 'Add to Anki'}</button>
@@ -378,7 +401,7 @@ export default function BridgeApp() {
             </div>
           : done
             ? <button className="button-primary" onClick={() => chooseFile()}><Camera size={20}/> Scan next page</button>
-            : <button className="button-primary" disabled={!selectedCount} onClick={() => setConfirming(true)}><Check size={20}/> Add {plural(selectedCount, 'word')}</button>}
+            : <button className="button-primary" disabled={!selectedCount} onClick={() => setConfirming(true)}><Check size={20}/> Add {plural(selectedCount, noun)}</button>}
       </div>
     </section>;
   }

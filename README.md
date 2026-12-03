@@ -1,6 +1,11 @@
 # Wortkarten
 
-Wortkarten is a PC bridge with a phone-friendly web interface. The PC receives a workbook photo from a phone on the same network, sends it in one multimodal request to the configured hosted extraction service, checks the chosen Anki deck for likely duplicates, and adds only confirmed new notes through AnkiConnect. Each new note creates both German↔English or German↔French cards. Existing notes are never modified or deleted.
+Wortkarten is a PC bridge with a phone-friendly web interface. The PC receives a page photo from a phone on the same network, sends it in one multimodal request to the configured hosted extraction service, checks the chosen Anki deck for likely duplicates, and adds only confirmed new notes through AnkiConnect. Existing notes are never modified or deleted.
+
+Two kinds of page work:
+
+- **Vocabulary list**: German↔English or German↔French word pairs. Each note (type `Wortkarten Vocabulary`) creates cards in both directions.
+- **Textbook page** (any subject): question → answer cards about the page's key facts, written in the page's own language. Each note (type `Wortkarten Q&A`, fields `Front`/`Back`) creates one card.
 
 ## Download and first run
 
@@ -49,9 +54,9 @@ The standalone build is platform-specific: build on Windows for Windows and Linu
 
 ## Workflow and privacy
 
-1. Scan/select a page and choose English↔German or French↔German and a live Anki deck.
+1. Scan/select a page, say whether it is a vocabulary list (then pick English↔German or French↔German) or a textbook page, and choose a live Anki deck.
 2. Explicitly consent to send the photo to the hosted model for extraction.
-3. Review/correct the TSV-derived terms. Likely duplicate pairs are flagged and skipped by default.
+3. Review/correct the extracted cards. Likely duplicates (the same pair, or the same question and answer) are flagged and skipped by default. A rescan that words a question differently is not caught.
 4. Confirm adding selected new notes. The bridge rechecks duplicates before calling AnkiConnect. Anki schedules the new cards normally; existing review schedules remain unchanged.
 
-The bridge processes image bytes in memory and does not intentionally store or log them. It stores extracted vocabulary and minimal batch/Anki note IDs for retry handling (in the user's data folder, pruned after 30 days). The hosted model service receives the image, so cloud retention and cost are controlled by that service, not by this local bridge.
+The bridge processes image bytes in memory and does not intentionally store or log them. It stores the extracted cards and minimal batch/Anki note IDs for retry handling (in the user's data folder, pruned after 30 days). The hosted model service receives the image, so cloud retention and cost are controlled by that service, not by this local bridge.
