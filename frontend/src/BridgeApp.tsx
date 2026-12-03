@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import { ArrowLeft, BookOpen, Camera, Check, ChevronDown, CircleAlert, ImageUp, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, X } from 'lucide-react';
 
 type Deck = { id: number; name: string };
@@ -55,6 +56,26 @@ function phoneUrls(status: Status) {
   return status.bridge_hosts.map((host) => `http://${host}:${status.bridge_port}`);
 }
 
+function PhoneLink({ urls }: { urls: string[] }) {
+  const [image, setImage] = useState('');
+  const url = urls[0];
+  useEffect(() => {
+    let current = true;
+    QRCode.toDataURL(url, { margin: 1, width: 360, errorCorrectionLevel: 'M', color: { dark: '#202820', light: '#ffffff' } })
+      .then((data) => { if (current) setImage(data); })
+      .catch(() => { if (current) setImage(''); });
+    return () => { current = false; };
+  }, [url]);
+  return <div className="phone-link">
+    {image && <img className="phone-qr" src={image} alt={`QR code for ${url}`} width={132} height={132}/>}
+    <div>
+      <b>Open on your phone</b>
+      <small>Point the phone camera at the code, or type:</small>
+      <small className="mono">{urls.join(' · ')}</small>
+    </div>
+  </div>;
+}
+
 function SetupCard({ settings, request, onChanged, onClose }: { settings: Status; request: RequestFn; onChanged: () => Promise<void>; onClose?: () => void }) {
   const [code, setCode] = useState('');
   const [saving, setSaving] = useState(false);
@@ -92,7 +113,7 @@ function SetupCard({ settings, request, onChanged, onClose }: { settings: Status
       <input type="checkbox" checked={settings.lan_access} disabled={saving} onChange={(event) => void save({ lan_access: event.target.checked })}/>
       <span><b>Let phones on this network connect</b><small>There is no sign-in: any device that can reach this PC can add cards. Use only at home or on your own hotspot, never on public Wi-Fi.</small></span>
     </label>
-    {settings.lan_access && urls.length > 0 && <div className="info-row"><Camera size={18}/><div><b>Open on your phone</b><small className="mono">{urls.join(' · ')}</small></div></div>}
+    {settings.lan_access && urls.length > 0 && <PhoneLink urls={urls}/>}
 
     <p className="muted small">Needs Anki Desktop with the AnkiConnect add-on running on this PC.</p>
     {problem && <div className="alert alert-error"><CircleAlert size={16}/><span>{problem}</span></div>}
@@ -349,7 +370,7 @@ export default function BridgeApp() {
         {busy ? <><LoaderCircle size={20} className="spin"/> Reading the page…</> : <><ScanLine size={20}/> {cardType === 'qa' ? 'Make cards' : 'Find words'}</>}
       </button>
 
-      {ON_PC && status?.lan_access && urls.length > 0 && <p className="muted small center">On your phone: <span className="mono">{urls[0]}</span></p>}
+      {ON_PC && status?.lan_access && urls.length > 0 && <PhoneLink urls={urls}/>}
     </section>;
   }
 

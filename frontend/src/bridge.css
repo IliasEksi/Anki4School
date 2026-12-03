@@ -161,3 +161,9 @@ button.photo:hover { border-color: #8ea48c; background: #f4f7f0; }
   .word-terms:not(.is-qa) { flex-direction: row; gap: 6px; }
   .word-terms:not(.is-qa) > :last-child { color: var(--ink); }
 }
+
+.phone-link { display: flex; align-items: center; gap: 16px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: white; }
+.phone-link > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.phone-link small { font-size: 13px; line-height: 1.45; color: var(--muted); }
+.phone-link .mono { color: var(--ink); }
+.phone-qr { flex: none; width: 132px; height: 132px; image-rendering: pixelated; }
