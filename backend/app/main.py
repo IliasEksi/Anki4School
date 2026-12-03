@@ -39,8 +39,46 @@ MAX_SCAN_BODY_BYTES = MAX_IMAGE_BYTES + 1024 * 1024
 MultiPartParser.spool_max_size = MAX_SCAN_BODY_BYTES + 1
 MODEL_NAME = "Wortkarten Vocabulary"
 MODEL_FIELDS = ["German", "English", "French", "LanguagePair", "WortkartenID"]
+QA_MODEL_NAME = "Wortkarten Q&A"
+QA_MODEL_FIELDS = ["Front", "Back", "WortkartenID"]
+# vocabulary: German <-> English/French pairs from a vocabulary list (two cards per note).
+# qa: question -> answer cards from an ordinary textbook page (one card per note).
+CardType = Literal["vocabulary", "qa"]
+MAX_CELL_CHARS = {"vocabulary": 300, "qa": 500}
+NOTE_MODELS = {
+    "vocabulary": {
+        "modelName": MODEL_NAME,
+        "inOrderFields": MODEL_FIELDS,
+        "cardTemplates": [
+            {
+                "Name": "German → English / French",
+                "Front": '<div class="label">German</div><div class="word">{{German}}</div>',
+                "Back": '{{FrontSide}}<hr id="answer"><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
+            },
+            {
+                "Name": "English / French → German",
+                "Front": '<div class="label">{{LanguagePair}}</div><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
+                "Back": '{{FrontSide}}<hr id="answer"><div class="word">{{German}}</div>',
+            },
+        ],
+        "css": ".card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}",
+    },
+    "qa": {
+        "modelName": QA_MODEL_NAME,
+        "inOrderFields": QA_MODEL_FIELDS,
+        "cardTemplates": [
+            {
+                "Name": "Question → Answer",
+                "Front": '<div class="question">{{Front}}</div>',
+                "Back": '{{FrontSide}}<hr id="answer"><div class="answer">{{Back}}</div>',
+            },
+        ],
+        "css": ".card{font-family:Arial,sans-serif;text-align:left;color:#20251f;background:#faf9f5;max-width:640px;margin:0 auto;padding:12px}.question{font-size:24px;line-height:1.35}.answer{font-size:22px;line-height:1.4}",
+    },
+}
 HISTORY_DAYS = 30
 LOCAL_HOSTNAMES = {"localhost", socket.gethostname().casefold()}
+CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
 
 def now() -> str:
@@ -94,6 +132,12 @@ def initialize_database() -> None:
             );
             """
         )
+        # Databases from before textbook pages have no card_type column; their
+        # batches are all vocabulary. For qa batches language_pair is '' and the
+        # entries' german/other columns hold the question/answer.
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(bridge_batches)")}
+        if "card_type" not in columns:
+            db.execute("ALTER TABLE bridge_batches ADD COLUMN card_type TEXT NOT NULL DEFAULT 'vocabulary'")
 
 
 def prune_history() -> None:
@@ -181,7 +225,8 @@ def allowed_host(host: str) -> bool:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return address.is_private or address.is_loopback
+    # 100.64.0.0/10 (CGNAT) is not "private" to Python but is what Tailscale uses.
+    return address.is_private or address.is_loopback or address in CGNAT_NETWORK
 
 
 class CrossSiteGuard:
@@ -275,38 +320,21 @@ def anki_request(action: str, params: dict | None = None, timeout: float = 5.0) 
     return payload.get("result")
 
 
-def ensure_note_model() -> None:
+def ensure_note_model(card_type: str = "vocabulary") -> None:
+    spec = NOTE_MODELS[card_type]
+    name = spec["modelName"]
     models = anki_request("modelNames")
     if not isinstance(models, list):
         raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid note-model list.")
-    if MODEL_NAME in models:
-        actual_fields = anki_request("modelFieldNames", {"modelName": MODEL_NAME})
-        if actual_fields != MODEL_FIELDS:
+    if name in models:
+        actual_fields = anki_request("modelFieldNames", {"modelName": name})
+        if actual_fields != spec["inOrderFields"]:
             raise HTTPException(
                 status_code=409,
-                detail=f"The Anki note type '{MODEL_NAME}' exists with incompatible fields. Rename or repair it in Anki before adding cards.",
+                detail=f"The Anki note type '{name}' exists with incompatible fields. Rename or repair it in Anki before adding cards.",
             )
         return
-    anki_request(
-        "createModel",
-        {
-            "modelName": MODEL_NAME,
-            "inOrderFields": MODEL_FIELDS,
-            "cardTemplates": [
-                {
-                    "Name": "German → English / French",
-                    "Front": '<div class="label">German</div><div class="word">{{German}}</div>',
-                    "Back": '{{FrontSide}}<hr id="answer"><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
-                },
-                {
-                    "Name": "English / French → German",
-                    "Front": '<div class="label">{{LanguagePair}}</div><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
-                    "Back": '{{FrontSide}}<hr id="answer"><div class="word">{{German}}</div>',
-                },
-            ],
-            "css": ".card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}",
-        },
-    )
+    anki_request("createModel", spec)
 
 
 def anki_quote(value: str) -> str:
@@ -319,17 +347,26 @@ def normalize(value: str) -> str:
     return " ".join(plain.casefold().split())
 
 
-def parse_tsv(tsv: str, language_pair: str) -> list[tuple[str, str]]:
-    column = LANGUAGE_COLUMNS[language_pair]
+def card_columns(card_type: str, language_pair: str) -> tuple[str, str]:
+    """The TSV header the extraction service answers with for this request."""
+    if card_type == "qa":
+        return ("Front", "Back")
+    return ("German", LANGUAGE_COLUMNS[language_pair])
+
+
+def parse_tsv(tsv: str, language_pair: str, card_type: str = "vocabulary") -> list[tuple[str, str]]:
+    expected = card_columns(card_type, language_pair)
+    max_cell = MAX_CELL_CHARS[card_type]
     rows = [line for line in tsv.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
     if not rows:
         return []
-    expected = ["German", column]
     header = [cell.strip().lstrip("\ufeff") for cell in rows[0].split("\t")]
     if [cell.casefold() for cell in header] == [cell.casefold() for cell in expected]:
         rows = rows[1:]
-    elif [cell.casefold() for cell in header] in (["german", "english"], ["german", "french"]):
-        raise HTTPException(status_code=422, detail=f"The model returned the wrong language columns. Expected German and {column}.")
+    elif card_type == "vocabulary" and [cell.casefold() for cell in header] in (["german", "english"], ["german", "french"]):
+        raise HTTPException(status_code=422, detail=f"The model returned the wrong language columns. Expected German and {expected[1]}.")
+    elif card_type == "qa" and [cell.casefold() for cell in header] in (["german", "english"], ["german", "french"]):
+        raise HTTPException(status_code=422, detail="The extraction service returned vocabulary instead of question cards. It may need an update to support textbook pages.")
     pairs: list[tuple[str, str]] = []
     seen = set()
     for line in rows:
@@ -337,8 +374,8 @@ def parse_tsv(tsv: str, language_pair: str) -> list[tuple[str, str]]:
         if len(cells) != 2:
             raise HTTPException(status_code=422, detail="The model response was not valid two-column TSV. Please try the scan again.")
         german, other = (cell.strip() for cell in cells)
-        if not german or not other or len(german) > 300 or len(other) > 300:
-            raise HTTPException(status_code=422, detail="The model returned an empty or too-long vocabulary field.")
+        if not german or not other or len(german) > max_cell or len(other) > max_cell:
+            raise HTTPException(status_code=422, detail="The model returned an empty or too-long card field.")
         key = (normalize(german), normalize(other))
         if key not in seen:
             seen.add(key)
@@ -370,16 +407,19 @@ def check_access(base_url: str, token: str) -> str:
     return str(install or "")
 
 
-def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: str) -> str:
+def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: str, card_type: str = "vocabulary") -> str:
     base_url = config.load_settings().extraction_url
     token = config.get_token()
     if not base_url or not token:
         raise HTTPException(status_code=503, detail="This bridge is not set up yet. Enter the access code in the settings on the PC.")
     headers = service_headers(base_url, token)
+    fields = {"card_type": card_type, "format": "tsv"}
+    if card_type == "vocabulary":
+        fields["language_pair"] = language_pair
     try:
         response = httpx.post(
             f"{base_url}/extract",
-            data={"language_pair": language_pair, "format": "tsv"},
+            data=fields,
             files={"image": ("workbook-page" + {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ""), image, content_type)},
             headers=headers,
             timeout=110.0,
@@ -388,6 +428,9 @@ def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: s
             raise HTTPException(status_code=429, detail="The extraction service is rate-limiting this PC. Wait a minute and try again.")
         if response.status_code == 401:
             raise HTTPException(status_code=502, detail="The extraction service no longer accepts this PC's access code. Ask for a new code and enter it in the settings on the PC.")
+        if response.status_code == 422 and card_type == "qa":
+            # A service that predates card_type insists on a language_pair.
+            raise HTTPException(status_code=502, detail="The extraction service does not support textbook pages yet. Ask for it to be updated.")
         response.raise_for_status()
         payload = response.json()
     except httpx.TimeoutException as exc:
@@ -402,7 +445,7 @@ def extract_tsv(image: bytes, filename: str, content_type: str, language_pair: s
     return tsv
 
 
-def find_duplicates(deck_name: str, language_pair: str, pairs: list[tuple[str, str]]) -> list[dict | None]:
+def find_duplicates(deck_name: str, language_pair: str, pairs: list[tuple[str, str]], card_type: str = "vocabulary") -> list[dict | None]:
     notes = anki_request("findNotes", {"query": f'deck:"{anki_quote(deck_name)}"'})
     if not isinstance(notes, list):
         raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid note search result.")
@@ -411,10 +454,8 @@ def find_duplicates(deck_name: str, language_pair: str, pairs: list[tuple[str, s
     infos = anki_request("notesInfo", {"notes": notes}, timeout=30.0)
     if not isinstance(infos, list):
         raise HTTPException(status_code=502, detail="AnkiConnect returned invalid note details.")
-    available = {"english", "french"}
-    other_field = LANGUAGE_COLUMNS[language_pair].casefold()
-    if other_field not in available:
-        raise HTTPException(status_code=400, detail="Unsupported language pair.")
+    # Field names (casefolded) holding the two sides of an existing note.
+    first_field, other_field = (column.casefold() for column in card_columns(card_type, language_pair))
 
     result: list[dict | None] = []
     for german, other in pairs:
@@ -425,7 +466,7 @@ def find_duplicates(deck_name: str, language_pair: str, pairs: list[tuple[str, s
                 name.casefold(): (value.get("value", "") if isinstance(value, dict) else str(value))
                 for name, value in fields.items()
             }
-            existing_german = normalize(field_values.get("german", ""))
+            existing_german = normalize(field_values.get(first_field, ""))
             existing_other = normalize(field_values.get(other_field, ""))
             # For foreign note types, compare the exact pair in any fields, but only
             # when both strings are present. This is conservative, not semantic.
@@ -473,8 +514,10 @@ class ConfirmInput(BaseModel):
 
 
 class EntryEdit(BaseModel):
-    german: str = Field(min_length=1, max_length=300)
-    other: str = Field(min_length=1, max_length=300)
+    # For qa batches german/other are the question/answer. The per-type limit
+    # (300 for vocabulary) is checked against the batch in edit_preview_entry.
+    german: str = Field(min_length=1, max_length=max(MAX_CELL_CHARS.values()))
+    other: str = Field(min_length=1, max_length=max(MAX_CELL_CHARS.values()))
 
 
 def find_managed_notes(deck_name: str, stable_ids: list[str]) -> dict[str, int]:
@@ -584,10 +627,15 @@ def create_deck(payload: DeckCreate) -> dict:
 @app.post("/api/scans")
 def create_scan(
     deck_name: str = Form(...),
-    language_pair: Literal["en-de", "fr-de"] = Form(...),
     consent: bool = Form(...),
     image: UploadFile = File(...),
+    card_type: CardType = Form("vocabulary"),
+    language_pair: Literal["en-de", "fr-de"] | None = Form(None),
 ) -> dict:
+    if card_type == "vocabulary" and language_pair is None:
+        raise HTTPException(status_code=422, detail="Choose the vocabulary languages.")
+    if card_type == "qa":
+        language_pair = None
     if not consent:
         raise HTTPException(status_code=400, detail="Consent is required before sending a page image to the hosted extraction service.")
     if image.content_type not in {"image/jpeg", "image/png", "image/webp"}:
@@ -598,28 +646,30 @@ def create_scan(
     deck_result = anki_request("deckNamesAndIds")
     if not isinstance(deck_result, dict) or deck_name not in deck_result:
         raise HTTPException(status_code=404, detail="That deck is not available in Anki. Refresh the deck list.")
-    tsv = extract_tsv(image_bytes, image.filename or "workbook-page.jpg", image.content_type, language_pair)
-    pairs = parse_tsv(tsv, language_pair)
+    pair = language_pair or ""
+    tsv = extract_tsv(image_bytes, image.filename or "workbook-page.jpg", image.content_type, pair, card_type)
+    pairs = parse_tsv(tsv, pair, card_type)
     if not pairs:
-        raise HTTPException(status_code=422, detail="No vocabulary pairs were found. Try a clearer photo or another page.")
-    duplicates = find_duplicates(deck_name, language_pair, pairs)
+        found = "question cards" if card_type == "qa" else "vocabulary pairs"
+        raise HTTPException(status_code=422, detail=f"No {found} were found. Try a clearer photo or another page.")
+    duplicates = find_duplicates(deck_name, pair, pairs, card_type)
     batch_id = str(uuid.uuid4())
     created_at = now()
     with connection() as db:
         db.execute(
-            "INSERT INTO bridge_batches (id, deck_name, language_pair, status, consent_at, created_at) VALUES (?, ?, ?, 'preview', ?, ?)",
-            (batch_id, deck_name, language_pair, created_at, created_at),
+            "INSERT INTO bridge_batches (id, deck_name, language_pair, card_type, status, consent_at, created_at) VALUES (?, ?, ?, ?, 'preview', ?, ?)",
+            (batch_id, deck_name, pair, card_type, created_at, created_at),
         )
         for (german, other), duplicate in zip(pairs, duplicates):
             db.execute(
                 """INSERT INTO bridge_entries
                    (id, batch_id, german, other, language_pair, duplicate, duplicate_note_id, duplicate_note_fields, state, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-                (str(uuid.uuid4()), batch_id, german, other, language_pair, *duplicate_columns(duplicate), created_at),
+                (str(uuid.uuid4()), batch_id, german, other, pair, *duplicate_columns(duplicate), created_at),
             )
         entries = [entry_payload(row) for row in db.execute("SELECT * FROM bridge_entries WHERE batch_id = ? ORDER BY rowid", (batch_id,))]
     # Image bytes become unreachable after return; never store or log them.
-    return {"id": batch_id, "deck_name": deck_name, "language_pair": language_pair, "entries": entries}
+    return {"id": batch_id, "deck_name": deck_name, "card_type": card_type, "language_pair": pair, "entries": entries}
 
 
 # One confirm at a time: a double tap (or phone + PC) must not run two addNotes
@@ -658,7 +708,8 @@ def _confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
         deck_result = anki_request("deckNamesAndIds")
         if not isinstance(deck_result, dict) or deck_name not in deck_result:
             raise HTTPException(status_code=404, detail="The selected deck is no longer available in Anki.")
-        ensure_note_model()
+        card_type = batch["card_type"]
+        ensure_note_model(card_type)
         results: dict[str, dict] = {}
         # First reconcile stable IDs. This handles a lost addNotes response safely
         # and avoids treating our own earlier successful add as a foreign duplicate.
@@ -675,7 +726,7 @@ def _confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
         # Close the preview/confirm race: pairs that appeared in Anki since the
         # preview are flagged and skipped individually; the rest are still added.
         if to_add:
-            duplicates = find_duplicates(deck_name, batch["language_pair"], [(row["german"], row["other"]) for row in to_add])
+            duplicates = find_duplicates(deck_name, batch["language_pair"], [(row["german"], row["other"]) for row in to_add], card_type)
             still_new = []
             for row, duplicate in zip(to_add, duplicates):
                 if duplicate:
@@ -687,17 +738,22 @@ def _confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
                 else:
                     still_new.append(row)
             to_add = still_new
-        other_field = LANGUAGE_COLUMNS[batch["language_pair"]]
         note_inputs = []
         for row in to_add:
-            fields = {"German": html.escape(row["german"]), "English": "", "French": "", "LanguagePair": other_field, "WortkartenID": row["id"]}
-            fields[other_field] = html.escape(row["other"])
+            if card_type == "qa":
+                fields = {"Front": html.escape(row["german"]), "Back": html.escape(row["other"]), "WortkartenID": row["id"]}
+                tags = ["wortkarten", "qa"]
+            else:
+                other_field = LANGUAGE_COLUMNS[batch["language_pair"]]
+                fields = {"German": html.escape(row["german"]), "English": "", "French": "", "LanguagePair": other_field, "WortkartenID": row["id"]}
+                fields[other_field] = html.escape(row["other"])
+                tags = ["wortkarten", batch["language_pair"]]
             note_inputs.append(
                 {
                     "deckName": deck_name,
-                    "modelName": MODEL_NAME,
+                    "modelName": NOTE_MODELS[card_type]["modelName"],
                     "fields": fields,
-                    "tags": ["wortkarten", batch["language_pair"]],
+                    "tags": tags,
                     # Anki's own check compares only the first field (German), which
                     # would block homonyms and the same word in en-de and fr-de. The
                     # bridge's pair-level check above is the duplicate guard.
@@ -739,7 +795,7 @@ def _confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
 def edit_preview_entry(batch_id: str, entry_id: str, payload: EntryEdit) -> dict:
     german, other = payload.german.strip(), payload.other.strip()
     if not german or not other:
-        raise HTTPException(status_code=422, detail="Both words are required.")
+        raise HTTPException(status_code=422, detail="Both sides of the card are required.")
     with connection() as db:
         batch = db.execute("SELECT * FROM bridge_batches WHERE id = ?", (batch_id,)).fetchone()
         row = db.execute(
@@ -747,8 +803,11 @@ def edit_preview_entry(batch_id: str, entry_id: str, payload: EntryEdit) -> dict
         ).fetchone()
     if not batch or not row:
         raise HTTPException(status_code=404, detail="Editable preview card not found.")
+    max_cell = MAX_CELL_CHARS[batch["card_type"]]
+    if len(german) > max_cell or len(other) > max_cell:
+        raise HTTPException(status_code=422, detail=f"Each side of the card can be at most {max_cell} characters.")
     try:
-        columns = duplicate_columns(find_duplicates(batch["deck_name"], batch["language_pair"], [(german, other)])[0])
+        columns = duplicate_columns(find_duplicates(batch["deck_name"], batch["language_pair"], [(german, other)], batch["card_type"])[0])
     except HTTPException:
         # Anki unreachable: keep the old flag. Confirm re-checks duplicates anyway.
         columns = (row["duplicate"], row["duplicate_note_id"], row["duplicate_note_fields"])
@@ -771,7 +830,7 @@ def get_batch(batch_id: str) -> dict:
         if not batch:
             raise HTTPException(status_code=404, detail="Preview batch not found.")
         rows = db.execute("SELECT * FROM bridge_entries WHERE batch_id = ? ORDER BY rowid", (batch_id,)).fetchall()
-    return {"id": batch_id, "status": batch["status"], "deck_name": batch["deck_name"], "language_pair": batch["language_pair"], "entries": [entry_payload(row) for row in rows]}
+    return {"id": batch_id, "status": batch["status"], "deck_name": batch["deck_name"], "card_type": batch["card_type"], "language_pair": batch["language_pair"], "entries": [entry_payload(row) for row in rows]}
 
 
 if __name__ == "__main__":

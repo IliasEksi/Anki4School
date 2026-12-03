@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # End-to-end smoke test against a deployed extraction service.
 # Verifies the full HTTP contract: /health + authenticated /extract with a real
-# workbook photo, without assuming any specific model provider.
+# page photo, without assuming any specific model provider.
 #
 # Usage:
-#   ./smoke.sh <service-url> <bearer-token> <image-file> [language_pair]
+#   ./smoke.sh <service-url> <bearer-token> <image-file> [en-de|fr-de|qa]
+# en-de/fr-de extract a vocabulary list; qa makes question/answer cards from a
+# textbook page.
 # <service-url> may be the base URL or include /extract.
 # Exit codes: 0 = both checks passed, 1 = a check failed (details printed).
 
 set -euo pipefail
 
-URL="${1:?usage: smoke.sh <service-url> <bearer-token> <image-file> [en-de|fr-de]}"
+URL="${1:?usage: smoke.sh <service-url> <bearer-token> <image-file> [en-de|fr-de|qa]}"
 TOKEN="${2:?missing bearer token}"
 IMAGE="${3:?missing image file (jpg/png/webp)}"
 PAIR="${4:-en-de}"
@@ -28,15 +30,21 @@ HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/health")" || fail "c
 [[ "$HTTP_CODE" == "200" ]] || fail "health returned $HTTP_CODE"
 echo "  ok ($HTTP_CODE)"
 
+if [[ "$PAIR" == "qa" ]]; then
+  CARD_FIELDS=(-F "card_type=qa")
+else
+  CARD_FIELDS=(-F "card_type=vocabulary" -F "language_pair=$PAIR")
+fi
+
 echo "== extract ($PAIR)"
 TSV="$(curl -sS -w '\n%{http_code}' -X POST "$BASE/extract" \
   -H "Authorization: Bearer $TOKEN" \
-  -F "image=@$IMAGE" -F "language_pair=$PAIR" -F "format=tsv")" || fail "request to /extract failed"
+  -F "image=@$IMAGE" "${CARD_FIELDS[@]}" -F "format=tsv")" || fail "request to /extract failed"
 HTTP_CODE="${TSV##*$'\n'}"
 BODY="${TSV%$'\n'*}"
 [[ "$HTTP_CODE" == "200" ]] || fail "/extract returned $HTTP_CODE: $BODY"
 echo "$BODY" | grep -q '"tsv"' || fail "response is not the expected JSON object: $BODY"
 ROWS="$(echo "$BODY" | sed 's/\\t/\t/g; s/\\n/\n/g' | awk -F'\t' 'NF==2 && NR>1 {n++} END {print n+0}')"
-[[ "$ROWS" -gt 0 ]] || fail "extraction returned zero vocabulary rows: $BODY"
+[[ "$ROWS" -gt 0 ]] || fail "extraction returned zero card rows: $BODY"
 echo "  ok (200, $ROWS rows)"
-echo "SMOKE OK: service is healthy and extracted $ROWS vocabulary rows."
+echo "SMOKE OK: service is healthy and extracted $ROWS card rows."

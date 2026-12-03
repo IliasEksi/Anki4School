@@ -2,7 +2,7 @@
 
 Reference implementation of the hosted image-to-TSV service described in [../.github/extraction-service-contract.md](../.github/extraction-service-contract.md). It is designed to run on **Google Cloud Run**: the PC bridge (`backend/`) calls it over HTTPS with a bearer token; AnkiConnect stays on the PC.
 
-- `POST /` (or `/extract`) with multipart fields `image`, `language_pair`, `format=tsv`, header `Authorization: Bearer <install token>`, returns `{"tsv": "..."}`.
+- `POST /` (or `/extract`) with multipart fields `image`, `card_type` (`vocabulary`, the default, or `qa` for question/answer cards from a textbook page), `language_pair` (vocabulary only), `format=tsv`, header `Authorization: Bearer <install token>`, returns `{"tsv": "..."}`.
 - `GET /whoami` with the same header returns `{"install": "<install-name>"}`; the bridge's setup page uses it to check an access code.
 - Model provider: Vertex AI (Gemini) via the Cloud Run service account when `GOOGLE_CLOUD_PROJECT` is set, otherwise the Gemini API via `GEMINI_API_KEY`. Provider credentials never leave the cloud side.
 - The service is stateless, keeps images in memory only, and logs metadata (sizes, row count, latency) — never image bytes.
@@ -59,15 +59,16 @@ Requests to `/extract` are checked for the token, a declared body size of at mos
 ## End-to-end smoke test
 
 After any deploy, model change, or token rotation, run the full HTTP path once
-with a real workbook photo (`./smoke.sh` is provider-agnostic — it only speaks
+with a real page photo (`./smoke.sh` is provider-agnostic — it only speaks
 the HTTP contract above):
 
 ```bash
-./smoke.sh "https://<cloud-run-service-url>" "<an install token>" page.jpg
+./smoke.sh "https://<cloud-run-service-url>" "<an install token>" page.jpg        # vocabulary, en-de
+./smoke.sh "https://<cloud-run-service-url>" "<an install token>" textbook.jpg qa # question/answer cards
 ```
 
 It checks `/health`, then an authenticated `POST /extract`, and fails unless
-the response is valid TSV with at least one vocabulary row. Then do one scan
+the response is valid TSV with at least one card row. Then do one scan
 through the phone UI (photo → consent → preview → add to Anki) to verify the
 bridge and AnkiConnect legs.
 

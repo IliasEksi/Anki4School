@@ -41,8 +41,8 @@ def test_cloud_preview_skips_duplicates_then_adds_new_notes_once(client, monkeyp
     add_calls = []
     extraction_calls = []
 
-    def fake_extract(image, filename, content_type, language_pair):
-        extraction_calls.append((image, filename, content_type, language_pair))
+    def fake_extract(image, filename, content_type, language_pair, card_type):
+        extraction_calls.append((image, filename, content_type, language_pair, card_type))
         return "German\tEnglish\ndas Haus\tthe house\nder Baum\tthe tree\n"
 
     def fake_anki(action, params=None, **_kwargs):
@@ -85,7 +85,7 @@ def test_cloud_preview_skips_duplicates_then_adds_new_notes_once(client, monkeyp
     )
     assert response.status_code == 200
     preview = response.json()
-    assert extraction_calls == [(b"ephemeral image bytes", "page.png", "image/png", "en-de")]
+    assert extraction_calls == [(b"ephemeral image bytes", "page.png", "image/png", "en-de", "vocabulary")]
     assert [entry["duplicate"] for entry in preview["entries"]] == [True, False]
     assert preview["entries"][0]["duplicate_note_id"] == 11
 
@@ -314,6 +314,9 @@ def test_extraction_sends_configured_bearer_token(monkeypatch):
     assert tsv == "German\tEnglish\nder Baum\tthe tree\n"
     assert captured["url"] == f"{SERVICE_URL}/extract"
     assert captured["headers"] == {"Authorization": "Bearer secret-token"}
+    assert captured["data"] == {"card_type": "vocabulary", "format": "tsv", "language_pair": "en-de"}
+    main.extract_tsv(b"image bytes", "page.png", "image/png", "", "qa")
+    assert captured["data"] == {"card_type": "qa", "format": "tsv"}
 
 
 def test_extract_maps_cloud_rate_limit_and_auth_errors(monkeypatch):
@@ -351,16 +354,23 @@ def test_extract_maps_cloud_rate_limit_and_auth_errors(monkeypatch):
         assert "access code" in exc.detail
 
 
-def make_fake_anki(notes, add_calls):
-    """Minimal AnkiConnect stand-in with a single 'Default' deck."""
+def make_fake_anki(notes, add_calls, created_models=None):
+    """Minimal AnkiConnect stand-in with a single 'Default' deck. Only the
+    vocabulary note type exists until createModel adds another."""
+    models = {main.MODEL_NAME: main.MODEL_FIELDS}
     def fake_anki(action, params=None, **_kwargs):
         params = params or {}
         if action == "deckNamesAndIds":
             return {"Default": 1}
         if action == "modelNames":
-            return [main.MODEL_NAME]
+            return list(models)
         if action == "modelFieldNames":
-            return main.MODEL_FIELDS
+            return models[params["modelName"]]
+        if action == "createModel":
+            models[params["modelName"]] = params["inOrderFields"]
+            if created_models is not None:
+                created_models.append(params)
+            return None
         if action == "findNotes":
             wanted = re.findall(r'WortkartenID:"([^"]+)"', params["query"])
             if wanted:
@@ -384,11 +394,14 @@ def existing_note(note_id, german, english):
     return {"noteId": note_id, "fields": {"German": {"value": german}, "English": {"value": english}, "French": {"value": ""}, "WortkartenID": {"value": ""}}}
 
 
-def scan(client, tsv, monkeypatch):
+def scan(client, tsv, monkeypatch, card_type="vocabulary"):
     monkeypatch.setattr(main, "extract_tsv", lambda *_args: tsv)
+    data = {"deck_name": "Default", "consent": "true", "card_type": card_type}
+    if card_type == "vocabulary":
+        data["language_pair"] = "en-de"
     response = client.post(
         "/api/scans",
-        data={"deck_name": "Default", "language_pair": "en-de", "consent": "true"},
+        data=data,
         files={"image": ("page.jpg", b"image", "image/jpeg")},
     )
     assert response.status_code == 200, response.text
@@ -403,9 +416,9 @@ def test_host_allowlist_blocks_dns_rebinding(client, monkeypatch):
     assert client.get("/api/status", headers={"Host": "evil.example"}).status_code == 400
     assert client.get("/api/status", headers={"Host": "192.168.1.5:8000"}).status_code == 200
     assert client.get("/api/status", headers={"Host": "localhost:8000"}).status_code == 200
-    for host in ("127.0.0.1", "10.0.0.2", "172.20.1.1", "::1", "my-pc.local"):
+    for host in ("127.0.0.1", "10.0.0.2", "172.20.1.1", "::1", "my-pc.local", "100.65.156.31"):
         assert main.allowed_host(host), host
-    for host in ("", "8.8.8.8", "evil.example", "127.0.0.1.nip.io"):
+    for host in ("", "8.8.8.8", "100.128.0.1", "evil.example", "127.0.0.1.nip.io"):
         assert not main.allowed_host(host), host
 
 
@@ -444,3 +457,100 @@ def test_edit_recomputes_duplicate_flag(client, monkeypatch):
 
 def test_anki_quote_escapes_search_syntax():
     assert main.anki_quote(r'a\b"c*d_e') == r'a\\b\"c\*d\_e'
+
+
+QA_TSV = "Front\tBack\nWas ist Photosynthese?\tDie Umwandlung von Lichtenergie in chemische Energie.\nWann begann der Erste Weltkrieg?\t1914\n"
+
+
+def test_textbook_page_makes_question_answer_notes(client, monkeypatch):
+    notes, add_calls, created_models = {}, [], []
+    monkeypatch.setattr(main, "anki_request", make_fake_anki(notes, add_calls, created_models))
+    preview = scan(client, QA_TSV, monkeypatch, card_type="qa")
+    assert preview["card_type"] == "qa" and preview["language_pair"] == ""
+    assert [(entry["german"], entry["other"]) for entry in preview["entries"]] == [
+        ("Was ist Photosynthese?", "Die Umwandlung von Lichtenergie in chemische Energie."),
+        ("Wann begann der Erste Weltkrieg?", "1914"),
+    ]
+    ids = [entry["id"] for entry in preview["entries"]]
+
+    result = client.post(f"/api/batches/{preview['id']}/confirm", json={"entry_ids": ids})
+    assert result.status_code == 200, result.text
+    assert [row["status"] for row in result.json()["results"]] == ["added", "added"]
+    # The Q&A note type is created on first use, with a single question -> answer card.
+    assert [model["modelName"] for model in created_models] == [main.QA_MODEL_NAME]
+    assert created_models[0]["inOrderFields"] == ["Front", "Back", "WortkartenID"]
+    assert len(created_models[0]["cardTemplates"]) == 1
+    note = add_calls[0][0]
+    assert note["modelName"] == main.QA_MODEL_NAME
+    assert note["fields"] == {"Front": "Was ist Photosynthese?", "Back": "Die Umwandlung von Lichtenergie in chemische Energie.", "WortkartenID": ids[0]}
+    assert note["tags"] == ["wortkarten", "qa"]
+    assert client.get(f"/api/batches/{preview['id']}").json()["card_type"] == "qa"
+
+    # Scanning the same page again flags the cards that are now in the deck.
+    again = scan(client, QA_TSV, monkeypatch, card_type="qa")
+    assert [entry["duplicate"] for entry in again["entries"]] == [True, True]
+
+
+def test_qa_cells_may_be_longer_than_vocabulary_cells(client, monkeypatch):
+    notes, add_calls = {}, []
+    monkeypatch.setattr(main, "anki_request", make_fake_anki(notes, add_calls))
+    long_answer = "a" * 450
+    assert main.parse_tsv(f"Front\tBack\nQ?\t{long_answer}\n", "", "qa") == [("Q?", long_answer)]
+    with pytest.raises(main.HTTPException):
+        main.parse_tsv(f"Front\tBack\nQ?\t{'a' * 501}\n", "", "qa")
+    with pytest.raises(main.HTTPException):
+        main.parse_tsv(f"German\tEnglish\nder Baum\t{long_answer}\n", "en-de")
+    # An old service answers a qa request with vocabulary columns.
+    with pytest.raises(main.HTTPException) as wrong:
+        main.parse_tsv("German\tEnglish\nder Baum\tthe tree\n", "", "qa")
+    assert "textbook pages" in wrong.value.detail
+
+    qa = scan(client, "Front\tBack\nQ?\tshort\n", monkeypatch, card_type="qa")
+    vocab = scan(client, "German\tEnglish\nder Baum\tthe tree\n", monkeypatch)
+    qa_url = f"/api/batches/{qa['id']}/entries/{qa['entries'][0]['id']}"
+    vocab_url = f"/api/batches/{vocab['id']}/entries/{vocab['entries'][0]['id']}"
+    assert client.put(qa_url, json={"german": "Q?", "other": long_answer}).status_code == 200
+    assert client.put(vocab_url, json={"german": "der Baum", "other": long_answer}).status_code == 422
+
+
+def test_vocabulary_scan_needs_a_language_pair(client, monkeypatch):
+    monkeypatch.setattr(main, "extract_tsv", lambda *_args: "German\tEnglish\nder Baum\tthe tree\n")
+    monkeypatch.setattr(main, "anki_request", make_fake_anki({}, []))
+    response = client.post(
+        "/api/scans",
+        data={"deck_name": "Default", "consent": "true"},
+        files={"image": ("page.jpg", b"image", "image/jpeg")},
+    )
+    assert response.status_code == 422
+
+
+def test_old_service_rejecting_qa_gets_a_clear_error(monkeypatch):
+    class FakeResponse:
+        status_code = 422
+
+    config.save_access(SERVICE_URL, "secret-token", "pc")
+    monkeypatch.setattr(main.httpx, "post", lambda url, **kwargs: FakeResponse())
+    with pytest.raises(main.HTTPException) as exc:
+        main.extract_tsv(b"image", "page.png", "image/png", "", "qa")
+    assert exc.value.status_code == 502
+    assert "textbook pages" in exc.value.detail
+
+
+def test_database_from_before_card_types_is_migrated(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "old.sqlite3"
+    old = sqlite3.connect(db_path)
+    old.execute(
+        "CREATE TABLE bridge_batches (id TEXT PRIMARY KEY, deck_name TEXT NOT NULL, language_pair TEXT NOT NULL, "
+        "status TEXT NOT NULL DEFAULT 'preview', consent_at TEXT NOT NULL, created_at TEXT NOT NULL)"
+    )
+    old.execute("INSERT INTO bridge_batches VALUES ('b1', 'Default', 'en-de', 'completed', 'now', 'now')")
+    old.commit()
+    old.close()
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(main, "DB_PATH", db_path)
+    main.initialize_database()
+    main.initialize_database()  # idempotent
+    with main.connection() as db:
+        assert db.execute("SELECT card_type FROM bridge_batches WHERE id = 'b1'").fetchone()["card_type"] == "vocabulary"
