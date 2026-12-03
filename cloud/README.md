@@ -99,3 +99,23 @@ printf '%s' "$DASHSCOPE_API_KEY" | gcloud secrets create model-api-key --project
 
 and merge; `Infra apply` redeploys the service with the new env vars. Verify with
 `./smoke.sh`. Note Qwen3-Max is text-only — for photo input use a Qwen-VL model.
+
+### How the model is asked
+
+The prompt asks for JSON cards with named sides (`german`/`english` or
+`french`, `question`/`answer`), so the model cannot swap the columns of a page
+that prints the foreign word first. With the Gemini providers the response is
+constrained by a JSON schema (`card_schema`); the service turns the cards into
+the contract's TSV. A response cut off at the output limit keeps its complete
+cards, and a model that answers in TSV anyway (some OpenAI-compatible ones) is
+still accepted.
+
+Two Gemini 3 settings, also Terraform variables (`thinking_level`, `media_resolution`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `THINKING_LEVEL` | `medium` | `minimal`/`low`/`medium`/`high`. Flash-Lite's own default is `minimal`, too little for page layouts. Set it empty for models without thinking levels (Gemini 2.5). |
+| `MEDIA_RESOLUTION` | `high` | How finely the model sees the photo; `high` keeps small print and accents legible. Empty means the model's default. |
+
+No temperature is sent to Gemini: Gemini 3 is tuned for its default, and 3.5
+models ignore a custom value. The `openai` provider still sends `temperature: 0`.

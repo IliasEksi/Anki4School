@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+import { preparePhoto } from './photo';
 import { ArrowLeft, BookOpen, Camera, Check, ChevronDown, CircleAlert, ImageUp, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, X } from 'lucide-react';
 
 type Deck = { id: number; name: string };
@@ -127,6 +128,9 @@ export default function BridgeApp() {
   const [languagePair, setLanguagePair] = useState<Pair>(() => stored(PAIR_KEY) === 'fr-de' ? 'fr-de' : 'en-de');
   const mode: Mode = cardType === 'qa' ? 'qa' : languagePair;
   const [file, setFile] = useState<File | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [photoWarning, setPhotoWarning] = useState('');
+  const photoChoice = useRef(0);
   const [previewUrl, setPreviewUrl] = useState('');
   const [batch, setBatch] = useState<Batch | null>(null);
   const [includeIds, setIncludeIds] = useState<string[]>([]);
@@ -195,11 +199,15 @@ export default function BridgeApp() {
     } finally { setRefreshing(false); setLoaded(true); }
   }
 
-  function chooseFile(value?: File) {
-    setError(''); setNotice(''); setBatch(null); setIncludeIds([]); setFile(value || null); setConsent(false); setConfirming(false);
-    if (value && !['image/jpeg', 'image/png', 'image/webp'].includes(value.type)) {
-      setFile(null); setError('Choose a JPG, PNG or WebP image.');
-    }
+  async function chooseFile(value?: File) {
+    const choice = ++photoChoice.current;
+    setError(''); setNotice(''); setBatch(null); setIncludeIds([]); setFile(null); setPhotoWarning(''); setConsent(false); setConfirming(false);
+    if (!value) { setPreparing(false); return; }
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(value.type)) { setPreparing(false); setError('Choose a JPG, PNG or WebP image.'); return; }
+    setPreparing(true);
+    const prepared = await preparePhoto(value);
+    if (choice !== photoChoice.current) return; // another photo was chosen meanwhile
+    setFile(prepared.file); setPhotoWarning(prepared.warning); setPreparing(false);
   }
 
   function chooseDeck(name: string) {
@@ -319,21 +327,29 @@ export default function BridgeApp() {
     return <section className="scan">
       {status && !ankiConnected && <div className="alert alert-warning"><CircleAlert size={16}/><span>{status.anki_error || 'Anki is not reachable. Start Anki Desktop with AnkiConnect on the PC, then tap refresh.'}</span></div>}
 
-      <input ref={cameraInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => { chooseFile(event.target.files?.[0]); event.target.value = ''; }}/>
-      <input ref={galleryInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => { chooseFile(event.target.files?.[0]); event.target.value = ''; }}/>
-      {previewUrl
+      <input ref={cameraInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => { void chooseFile(event.target.files?.[0]); event.target.value = ''; }}/>
+      <input ref={galleryInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => { void chooseFile(event.target.files?.[0]); event.target.value = ''; }}/>
+      {preparing
+        ? <div className="photo photo-preparing" role="status"><LoaderCircle size={28} className="spin"/><span>Preparing the photo…</span></div>
+        : previewUrl
         ? <div className="photo photo-selected">
             <img src={previewUrl} alt="Selected workbook page"/>
-            <button className="photo-remove" onClick={() => chooseFile()} disabled={busy} aria-label="Remove photo"><X size={18}/></button>
+            <button className="photo-remove" onClick={() => void chooseFile()} disabled={busy} aria-label="Remove photo"><X size={18}/></button>
           </div>
-        : <div className="photo-empty" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); chooseFile(event.dataTransfer.files[0]); }}>
+        : <div className="photo-empty" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); void chooseFile(event.dataTransfer.files[0]); }}>
             <button className="photo" onClick={() => (ON_PC ? galleryInput : cameraInput).current?.click()}>
               {ON_PC ? <ImageUp size={32}/> : <Camera size={32}/>}
               <b>{ON_PC ? 'Choose a page photo' : 'Photograph a page'}</b>
-              <span>{ON_PC ? 'or drop an image here' : 'JPG, PNG or WebP'}</span>
+              <span>{ON_PC ? 'or drop an image here' : 'Hold the phone straight over the page, fill the screen with it, in good light'}</span>
             </button>
             {!ON_PC && <button className="link-button" onClick={() => galleryInput.current?.click()}><ImageUp size={16}/> Choose from gallery</button>}
           </div>}
+
+      {file && photoWarning && <div className="alert alert-warning photo-warning" role="status">
+        <CircleAlert size={16}/>
+        <span>{photoWarning}</span>
+        <button className="link-button" onClick={() => (ON_PC ? galleryInput : cameraInput).current?.click()} disabled={busy}>{ON_PC ? 'Choose another' : 'Retake'}</button>
+      </div>}
 
       <div className="settings-grid">
         <div className="segmented" role="radiogroup" aria-label="What's on the page?">
@@ -382,7 +398,7 @@ export default function BridgeApp() {
     const done = addedCount > 0 && selectedCount === 0;
     return <section className="review">
       <div className="review-head">
-        <button className="icon-button" onClick={() => chooseFile()} disabled={adding} aria-label="Back to scanning"><ArrowLeft size={22}/></button>
+        <button className="icon-button" onClick={() => void chooseFile()} disabled={adding} aria-label="Back to scanning"><ArrowLeft size={22}/></button>
         <div>
           <h1>{plural(current.entries.length, noun)} found</h1>
           <small>{current.deck_name} · {qa ? 'Textbook page' : `${other} ↔ German`}{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}</small>
@@ -424,7 +440,7 @@ export default function BridgeApp() {
               </div>
             </div>
           : done
-            ? <button className="button-primary" onClick={() => chooseFile()}><Camera size={20}/> Scan next page</button>
+            ? <button className="button-primary" onClick={() => void chooseFile()}><Camera size={20}/> Scan next page</button>
             : <button className="button-primary" disabled={!selectedCount} onClick={() => setConfirming(true)}><Check size={20}/> Add {plural(selectedCount, noun)}</button>}
       </div>
     </section>;

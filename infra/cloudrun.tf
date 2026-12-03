@@ -51,6 +51,16 @@ resource "google_cloud_run_v2_service" "extraction" {
         value = var.model_provider
       }
 
+      env {
+        name  = "THINKING_LEVEL"
+        value = var.thinking_level
+      }
+
+      env {
+        name  = "MEDIA_RESOLUTION"
+        value = var.media_resolution
+      }
+
       dynamic "env" {
         for_each = var.model_base_url != "" ? [1] : []
         content {

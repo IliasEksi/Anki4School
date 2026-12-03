@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -36,31 +38,43 @@ def test_health_needs_no_auth(client):
 def test_extract_returns_sanitized_tsv(client, monkeypatch):
     seen = {}
 
-    def fake_provider(image, content_type, prompt):
-        seen.update(image=image, content_type=content_type, prompt=prompt)
-        return "```tsv\nGerman\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n```\n"
+    def fake_provider(image, content_type, prompt, schema):
+        seen.update(image=image, content_type=content_type, prompt=prompt, schema=schema)
+        return '{"cards": [{"german": "der Baum", "english": "the tree"}, {"german": "der Hund", "english": "the dog"}]}'
 
     monkeypatch.setattr(service, "call_provider", fake_provider)
     # No card_type field, as sent by bridges that predate it: a vocabulary request.
     response = post_scan(client)
     assert response.status_code == 200
     assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0}
-    assert seen == {"image": b"fake image bytes", "content_type": "image/png", "prompt": service.build_prompt("vocabulary", "en-de")}
+    assert seen == {
+        "image": b"fake image bytes",
+        "content_type": "image/png",
+        "prompt": service.build_prompt("vocabulary", "en-de"),
+        "schema": service.card_schema("vocabulary", "en-de"),
+    }
 
 
 def test_extract_qa_cards_from_a_textbook_page(client, monkeypatch):
     seen = {}
 
-    def fake_provider(image, content_type, prompt):
-        seen["prompt"] = prompt
-        return "Front\tBack\nWas ist Photosynthese?\tUmwandlung von Licht in chemische Energie\nWer?\t" + "x" * 501 + "\n"
+    def fake_provider(image, content_type, prompt, schema):
+        seen.update(prompt=prompt, schema=schema)
+        cards = [
+            # A line break inside a JSON value becomes a space, not a broken row.
+            {"question": "Was ist Photosynthese?", "answer": "Umwandlung von Licht\nin chemische Energie"},
+            {"question": "Wer?", "answer": "x" * 501},
+        ]
+        return json.dumps({"cards": cards})
 
     monkeypatch.setattr(service, "call_provider", fake_provider)
     response = post_scan(client, data={"card_type": "qa", "format": "tsv"})
     assert response.status_code == 200
     assert response.json() == {"tsv": "Front\tBack\nWas ist Photosynthese?\tUmwandlung von Licht in chemische Energie\n", "rows_dropped": 1}
     assert seen["prompt"] == service.build_prompt("qa", "")
-    assert "header: Front\\tBack" in seen["prompt"] and "same language as the page" in seen["prompt"]
+    assert '"question"' in seen["prompt"] and "same language as the page" in seen["prompt"]
+    assert "at most 25" not in seen["prompt"]
+    assert list(seen["schema"]["properties"]["cards"]["items"]["properties"]) == ["question", "answer"]
     # language_pair is ignored for qa.
     assert post_scan(client, data={"card_type": "qa", "language_pair": "de-es", "format": "tsv"}).status_code == 200
 
@@ -122,6 +136,44 @@ def test_sanitize_tsv_for_qa_uses_front_back_and_longer_cells():
     answer = "y" * 500
     raw = "front\tback\nQ1?\t" + answer + "\nQ2?\t" + "z" * 501 + "\n"
     assert service.sanitize_tsv(raw, ("Front", "Back"), 500) == ("Front\tBack\nQ1?\t" + answer + "\n", 1)
+
+
+def test_json_cards_use_named_sides_and_drop_incomplete_cards():
+    raw = '```json\n{"cards": [{"french": "le chien", "german": "der Hund"}, {"german": "die Katze", "french": ""}, "junk"]}\n```'
+    assert service.model_output_to_tsv(raw, "vocabulary", "fr-de") == ("German\tFrench\nder Hund\tle chien\n", 1)
+
+
+def test_truncated_json_keeps_complete_cards():
+    raw = '{"cards": [{"german": "der Baum", "english": "the tree"}, {"german": "der Hund", "english": "the d'
+    assert service.model_output_to_tsv(raw, "vocabulary", "en-de") == ("German\tEnglish\nder Baum\tthe tree\n", 0)
+
+
+def test_json_without_cards_is_a_502():
+    for raw in ('{"cards": []}', '{"other": 1}', "[1, 2]", '{"cards": [{"german": "a"'):
+        with pytest.raises(service.HTTPException) as exc:
+            service.model_output_to_tsv(raw, "vocabulary", "en-de")
+        assert exc.value.status_code == 502
+
+
+def test_vocabulary_prompt_pins_the_german_side():
+    prompt = service.build_prompt("vocabulary", "en-de")
+    assert '"german" always holds the German side' in prompt
+    assert '{"cards": [{"german": "...", "english": "..."}' in prompt
+
+
+def test_gemini_config_sets_json_thinking_and_resolution(monkeypatch):
+    monkeypatch.setattr(service, "THINKING_LEVEL", "MEDIUM")
+    monkeypatch.setattr(service, "MEDIA_RESOLUTION", "HIGH")
+    config = service.gemini_config(service.card_schema("qa", ""))
+    assert config.response_mime_type == "application/json"
+    assert config.response_json_schema["required"] == ["cards"]
+    assert config.thinking_config.thinking_level.value == "MEDIUM"
+    assert config.media_resolution.value == "MEDIA_RESOLUTION_HIGH"
+    assert config.temperature is None
+    monkeypatch.setattr(service, "THINKING_LEVEL", "")
+    monkeypatch.setattr(service, "MEDIA_RESOLUTION", "")
+    config = service.gemini_config(None)
+    assert config.thinking_config is None and config.media_resolution is None and config.response_mime_type is None
 
 
 def test_extract_reports_dropped_rows(client, monkeypatch):
