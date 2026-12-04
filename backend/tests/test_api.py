@@ -73,6 +73,8 @@ def test_cloud_preview_skips_duplicates_then_adds_new_notes_once(client, monkeyp
                 notes[note_id] = {"noteId": note_id, "fields": {name: {"value": value} for name, value in note["fields"].items()}}
                 added_ids.append(note_id)
             return added_ids
+        if action == "sync":
+            return None
         raise AssertionError(f"Unexpected AnkiConnect action: {action}")
 
     monkeypatch.setattr(main, "extract_tsv", fake_extract)
@@ -239,6 +241,8 @@ def test_uncertain_add_reconciles_stable_note_without_readding(client, monkeypat
             note = params["notes"][0]
             saved_note = {"noteId": 55, "fields": {name: {"value": value} for name, value in note["fields"].items()}}
             raise main.HTTPException(status_code=503, detail="simulated lost response")
+        if action == "sync":
+            return None
         raise AssertionError(action)
 
     monkeypatch.setattr(main, "extract_tsv", fake_extract)
@@ -386,6 +390,8 @@ def make_fake_anki(notes, add_calls, created_models=None):
                 notes[nid] = {"noteId": nid, "fields": {name: {"value": value} for name, value in note["fields"].items()}}
                 added.append(nid)
             return added
+        if action == "sync":
+            return None
         raise AssertionError(action)
     return fake_anki
 
@@ -453,6 +459,69 @@ def test_edit_recomputes_duplicate_flag(client, monkeypatch):
     assert edited.json()["duplicate"] is False
     assert client.put(url, json={"german": "das Haus", "other": "the house"}).json()["duplicate"] is True
     assert client.put(url, json={"german": "  ", "other": "x"}).status_code == 422
+
+
+def test_confirm_syncs_to_ankiweb_best_effort(client, monkeypatch):
+    notes, add_calls, sync_calls = {}, [], []
+    fake = make_fake_anki(notes, add_calls)
+    sync_error = None
+
+    def anki(action, params=None, **kw):
+        if action == "sync":
+            sync_calls.append(kw.get("timeout"))
+            if sync_error:
+                raise main.HTTPException(status_code=502, detail=sync_error)
+            return None
+        return fake(action, params, **kw)
+
+    monkeypatch.setattr(main, "anki_request", anki)
+    preview = scan(client, "German\tEnglish\ndas Haus\tthe house\nder Baum\tthe tree\n", monkeypatch)
+    house, tree = (entry["id"] for entry in preview["entries"])
+    url = f"/api/batches/{preview['id']}/confirm"
+    result = client.post(url, json={"entry_ids": [house]}).json()
+    assert result["sync"] == {"ok": True, "error": None} and len(sync_calls) == 1
+
+    sync_error = "AnkiConnect error: auth not configured"
+    result = client.post(url, json={"entry_ids": [tree]})
+    assert result.status_code == 200
+    assert result.json()["sync"] == {"ok": False, "error": sync_error}
+    assert [row["status"] for row in result.json()["results"]] == ["added"]
+
+
+def test_recheck_follows_changes_made_in_anki(client, monkeypatch):
+    notes, add_calls = {1: existing_note(1, "das Haus", "the house")}, []
+    fake = make_fake_anki(notes, add_calls)
+    decks = {"Default": 1}
+    monkeypatch.setattr(main, "anki_request", lambda action, params=None, **kw: dict(decks) if action == "deckNamesAndIds" else fake(action, params, **kw))
+    preview = scan(client, "German\tEnglish\ndas Haus\tthe house\nder Baum\tthe tree\n", monkeypatch)
+    assert [entry["duplicate"] for entry in preview["entries"]] == [True, False]
+    url = f"/api/batches/{preview['id']}/recheck"
+
+    # The existing note is deleted and another one added while reviewing.
+    del notes[1]
+    notes[2] = existing_note(2, "der Baum", "the tree")
+    result = client.post(url).json()
+    assert result["deck_available"] is True
+    assert [entry["duplicate"] for entry in result["entries"]] == [False, True]
+
+    # The deck itself is deleted: flags are kept, the deck is reported missing.
+    del decks["Default"]
+    result = client.post(url).json()
+    assert result["deck_available"] is False
+    assert [entry["duplicate"] for entry in result["entries"]] == [False, True]
+    assert client.post("/api/batches/nope/recheck").status_code == 404
+
+
+def test_create_deck_returns_the_name_anki_uses(client, monkeypatch):
+    def fake_anki(action, params=None, **_kwargs):
+        if action == "createDeck":
+            return 7  # Anki matched the existing deck case-insensitively
+        if action == "deckNamesAndIds":
+            return {"Default": 1, "Spanish": 7}
+        raise AssertionError(action)
+
+    monkeypatch.setattr(main, "anki_request", fake_anki)
+    assert client.post("/api/decks", json={"name": "spanish"}).json() == {"id": 7, "name": "Spanish"}
 
 
 def test_anki_quote_escapes_search_syntax():

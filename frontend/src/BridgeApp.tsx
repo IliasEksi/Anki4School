@@ -33,6 +33,7 @@ const pairName = (pair: string) => pair === 'fr-de' ? 'French' : 'English';
 const DECK_KEY = 'wortkarten-deck-name';
 const PAIR_KEY = 'wortkarten-language-pair';
 const CARD_TYPE_KEY = 'wortkarten-card-type';
+const POLL_MS = 5000;
 const MODES: { mode: Mode; label: string; detail: string }[] = [
   { mode: 'en-de', label: 'English', detail: '↔ German' },
   { mode: 'fr-de', label: 'French', detail: '↔ German' },
@@ -156,7 +157,29 @@ export default function BridgeApp() {
   const duplicateCount = batch?.entries.filter((entry) => entry.duplicate).length || 0;
   const addedCount = batch?.entries.filter((entry) => entry.state === 'added').length || 0;
 
+  const [deckMissing, setDeckMissing] = useState(false);
+  const deckNameRef = useRef(deckName);
+  deckNameRef.current = deckName;
+  const batchRef = useRef(batch);
+  batchRef.current = batch;
+  const decksLoaded = useRef(false);
+  const refreshInFlight = useRef<Promise<void> | null>(null);
+
   useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    const sync = () => {
+      if (document.visibilityState !== 'visible') return;
+      void refresh(true);
+      const current = batchRef.current;
+      if (current?.entries.some((entry) => entry.state === 'pending')) void recheckBatch(current.id);
+    };
+    // The deck list is cheap to read, so it is also polled; the review's
+    // duplicate check reads the whole deck, so it runs on focus only.
+    const poll = window.setInterval(() => { if (document.visibilityState === 'visible') void refresh(true); }, POLL_MS);
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', sync);
+    return () => { window.clearInterval(poll); window.removeEventListener('focus', sync); document.removeEventListener('visibilitychange', sync); };
+  }, []);
   useEffect(() => {
     if (!file) { setPreviewUrl(''); return; }
     const url = URL.createObjectURL(file);
@@ -177,31 +200,87 @@ export default function BridgeApp() {
     return response;
   }
 
-  async function refresh() {
-    setError(''); setRefreshing(true);
+  // Anki can change behind the page's back (decks deleted, renamed or added,
+  // Anki closed), so the page re-reads it when it regains focus and, while
+  // visible, every few seconds. Background refreshes are silent: they don't
+  // clear or raise connection errors, only report a deck that disappeared.
+  async function refresh(silent = false) {
+    if (refreshInFlight.current) { if (silent) return; await refreshInFlight.current; }
+    const run = (async () => {
+      if (!silent) { setError(''); setRefreshing(true); }
+      try {
+        const [statusResult, decksResult] = await Promise.allSettled([request('/api/status'), request('/api/decks')]);
+        let fetchedStatus: Status | null = null;
+        if (statusResult.status === 'fulfilled') {
+          fetchedStatus = await statusResult.value.json();
+          setStatus(fetchedStatus);
+        }
+        else { if (!silent) setError(message(statusResult.reason)); setStatus(null); }
+        if (decksResult.status === 'fulfilled') {
+          const nextDecks: Deck[] = await decksResult.value.json();
+          nextDecks.sort((a, b) => a.name.localeCompare(b.name));
+          setDecks(nextDecks);
+          applyDeckList(nextDecks);
+        } else if (statusResult.status === 'fulfilled') {
+          if (fetchedStatus?.anki === 'connected' && !silent) setError(message(decksResult.reason));
+          setDecks([]);
+        }
+      } finally { if (!silent) setRefreshing(false); setLoaded(true); }
+    })();
+    refreshInFlight.current = run;
+    try { await run; } finally { if (refreshInFlight.current === run) refreshInFlight.current = null; }
+  }
+
+  // Keeps the chosen deck if it still exists. Only the first list picks a deck
+  // by itself; later, a deck that vanished clears the choice instead of
+  // silently switching to another deck the cards would then go to.
+  function applyDeckList(nextDecks: Deck[]) {
+    const has = (name: string | null) => Boolean(name) && nextDecks.some((deck) => deck.name === name);
+    const current = deckNameRef.current;
+    const reviewing = batchRef.current;
+    if (reviewing) setDeckMissing(!has(reviewing.deck_name));
+    if (!decksLoaded.current) {
+      decksLoaded.current = true;
+      const saved = stored(DECK_KEY);
+      setDeckName(has(current) ? current : has(saved) ? saved! : nextDecks[0]?.name || '');
+    } else if (current && !has(current)) {
+      setDeckName('');
+      // The review screen shows its own warning for its deck.
+      if (!reviewing) setError(`The deck “${current}” no longer exists in Anki. Choose another deck.`);
+    }
+  }
+
+  async function recheckBatch(batchId: string) {
     try {
-      const [statusResult, decksResult] = await Promise.allSettled([request('/api/status'), request('/api/decks')]);
-      let fetchedStatus: Status | null = null;
-      if (statusResult.status === 'fulfilled') {
-        fetchedStatus = await statusResult.value.json();
-        setStatus(fetchedStatus);
-      }
-      else { setError(message(statusResult.reason)); setStatus(null); }
-      if (decksResult.status === 'fulfilled') {
-        const nextDecks: Deck[] = await decksResult.value.json();
-        setDecks(nextDecks);
-        const saved = stored(DECK_KEY);
-        setDeckName(nextDecks.some((deck) => deck.name === saved) ? saved! : nextDecks[0]?.name || '');
-      } else if (statusResult.status === 'fulfilled') {
-        if (fetchedStatus?.anki === 'connected') setError(message(decksResult.reason));
-        setDecks([]);
-      }
-    } finally { setRefreshing(false); setLoaded(true); }
+      const fresh: Batch & { deck_available: boolean } = await (await request(`/api/batches/${batchId}/recheck`, { method: 'POST' })).json();
+      const flags = new Map(fresh.entries.map((entry) => [entry.id, entry]));
+      // Take only the duplicate flags: the text may hold an edit not saved yet.
+      setBatch((current) => current?.id === batchId ? {
+        ...current,
+        entries: current.entries.map((entry) => {
+          const update = flags.get(entry.id);
+          return update && entry.state === 'pending' ? { ...entry, duplicate: update.duplicate, duplicate_note_id: update.duplicate_note_id, duplicate_note_fields: update.duplicate_note_fields } : entry;
+        }),
+      } : current);
+      const nowDuplicate = new Set(fresh.entries.filter((entry) => entry.duplicate).map((entry) => entry.id));
+      setIncludeIds((current) => current.filter((id) => !nowDuplicate.has(id)));
+      setDeckMissing(!fresh.deck_available);
+    } catch { /* Anki unreachable: the status pill shows it; confirm re-checks anyway */ }
+  }
+
+  async function recreateDeck(name: string) {
+    setBusy(true); setError('');
+    try {
+      await request('/api/decks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      if (batchRef.current) await recheckBatch(batchRef.current.id);
+      await refresh(true);
+    } catch (caught) { setError(message(caught)); }
+    finally { setBusy(false); }
   }
 
   async function chooseFile(value?: File) {
     const choice = ++photoChoice.current;
-    setError(''); setNotice(''); setBatch(null); setIncludeIds([]); setFile(null); setPhotoWarning(''); setConsent(false); setConfirming(false);
+    setError(''); setNotice(''); setBatch(null); setIncludeIds([]); setFile(null); setPhotoWarning(''); setConsent(false); setConfirming(false); setDeckMissing(false);
     if (!value) { setPreparing(false); return; }
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(value.type)) { setPreparing(false); setError('Choose a JPG, PNG or WebP image.'); return; }
     setPreparing(true);
@@ -226,8 +305,11 @@ export default function BridgeApp() {
     try {
       const response = await request('/api/decks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newDeck.trim() }) });
       const deck: Deck = await response.json();
-      setDecks((current) => [...current, deck].sort((a, b) => a.name.localeCompare(b.name)));
+      // The name may already exist (Anki returns that deck), and "A::B" also
+      // creates "A", so re-read the list rather than appending to it.
       chooseDeck(deck.name); setCreateDeckMode(false); setNewDeck('');
+      setDecks((current) => current.some((existing) => existing.id === deck.id) ? current : [...current, deck].sort((a, b) => a.name.localeCompare(b.name)));
+      await refresh(true);
     } catch (caught) { setError(message(caught)); }
     finally { setBusy(false); }
   }
@@ -243,9 +325,13 @@ export default function BridgeApp() {
       const found: Batch = await response.json();
       setBatch(found);
       setIncludeIds(found.entries.filter((entry) => !entry.duplicate).map((entry) => entry.id));
-      setFile(null); setConsent(false);
+      setFile(null); setConsent(false); setDeckMissing(false);
       window.scrollTo({ top: 0 });
-    } catch (caught) { setError(message(caught)); }
+    } catch (caught) {
+      setError(message(caught));
+      // E.g. the deck was deleted in Anki: bring the list up to date.
+      void refresh(true);
+    }
     finally { setBusy(false); }
   }
 
@@ -290,7 +376,10 @@ export default function BridgeApp() {
     try {
       await Promise.allSettled([...pendingSaves.current]);
       const response = await request(`/api/batches/${batch.id}/confirm`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entry_ids: includeIds }) });
-      const result: { results: ConfirmResult[] } = await response.json();
+      const result: { results: ConfirmResult[]; sync?: { ok: boolean; error: string | null } } = await response.json();
+      const syncNote = !result.sync ? '' : result.sync.ok
+        ? ' Synced to AnkiWeb, so just sync on your phone.'
+        : ` Couldn't sync to AnkiWeb (${result.sync.error || 'unknown error'}); sync in Anki on the PC.`;
       const count = (outcome: ConfirmResult['status']) => result.results.filter((row) => row.status === outcome).length;
       const added = count('added');
       const rejected = count('duplicate_or_failed');
@@ -305,9 +394,12 @@ export default function BridgeApp() {
           return entry;
         }),
       } : current);
-      setNotice(`Added ${plural(added, 'note')} to “${batch.deck_name}”.${nowDuplicate ? ` ${nowDuplicate} skipped (already in deck).` : ''}${rejected ? ` ${rejected} rejected by Anki.` : ''}`);
+      setNotice(`Added ${plural(added, 'note')} to “${batch.deck_name}”.${nowDuplicate ? ` ${nowDuplicate} skipped (already in deck).` : ''}${rejected ? ` ${rejected} rejected by Anki.` : ''}${syncNote}`);
       setConfirming(false); setIncludeIds([]); await refresh();
-    } catch (caught) { setError(message(caught)); }
+    } catch (caught) {
+      setError(message(caught)); setConfirming(false);
+      await recheckBatch(batch.id);
+    }
     finally { setAdding(false); }
   }
 
@@ -405,6 +497,12 @@ export default function BridgeApp() {
         </div>
       </div>
 
+      {deckMissing && <div className="alert alert-warning" role="status">
+        <CircleAlert size={16}/>
+        <span>The deck “{current.deck_name}” was deleted in Anki, so these cards can't be added to it.</span>
+        <button className="link-button" onClick={() => void recreateDeck(current.deck_name)} disabled={busy || adding || !ankiConnected}>Create it again</button>
+      </div>}
+
       {current.entries.length
         ? <ul className="word-list">
             {current.entries.map((entry) => {
@@ -441,7 +539,7 @@ export default function BridgeApp() {
             </div>
           : done
             ? <button className="button-primary" onClick={() => void chooseFile()}><Camera size={20}/> Scan next page</button>
-            : <button className="button-primary" disabled={!selectedCount} onClick={() => setConfirming(true)}><Check size={20}/> Add {plural(selectedCount, noun)}</button>}
+            : <button className="button-primary" disabled={!selectedCount || deckMissing} onClick={() => setConfirming(true)}><Check size={20}/> Add {plural(selectedCount, noun)}</button>}
       </div>
     </section>;
   }
