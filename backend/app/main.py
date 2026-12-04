@@ -621,6 +621,11 @@ def create_deck(payload: DeckCreate) -> dict:
     if not name:
         raise HTTPException(status_code=422, detail="Deck name cannot be blank.")
     deck_id = anki_request("createDeck", {"deck": name})
+    # Anki deck names are case-insensitive: "spanish" returns the existing
+    # "Spanish" deck. Report the name Anki actually uses, or scans would 404.
+    decks = anki_request("deckNamesAndIds")
+    if isinstance(decks, dict):
+        name = next((existing for existing, existing_id in decks.items() if existing_id == deck_id), name)
     return {"id": deck_id, "name": name}
 
 
@@ -688,7 +693,21 @@ def record_added(db: sqlite3.Connection, entry_id: str, note_id: int, deck_name:
 @app.post("/api/batches/{batch_id}/confirm")
 def confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
     with _confirm_lock:
-        return _confirm_batch(batch_id, payload)
+        result = _confirm_batch(batch_id, payload)
+    # Push new notes to AnkiWeb so the phone only needs its own sync. Best effort:
+    # the notes are already in Anki, so a failed sync (not signed in to AnkiWeb,
+    # offline, a full sync needing confirmation in Anki) never fails the confirm.
+    if any(row["status"] == "added" for row in result["results"]):
+        result["sync"] = sync_to_ankiweb()
+    return result
+
+
+def sync_to_ankiweb() -> dict:
+    try:
+        anki_request("sync", timeout=60.0)
+    except HTTPException as exc:
+        return {"ok": False, "error": exc.detail}
+    return {"ok": True, "error": None}
 
 
 def _confirm_batch(batch_id: str, payload: ConfirmInput) -> dict:
@@ -821,6 +840,34 @@ def edit_preview_entry(batch_id: str, entry_id: str, payload: EntryEdit) -> dict
             raise HTTPException(status_code=404, detail="Editable preview card not found.")
         row = db.execute("SELECT * FROM bridge_entries WHERE id = ?", (entry_id,)).fetchone()
     return entry_payload(row)
+
+
+@app.post("/api/batches/{batch_id}/recheck")
+def recheck_batch(batch_id: str) -> dict:
+    """Re-reads the batch's deck in Anki: whether it still exists, and the duplicate
+    flags of pending rows in both directions (confirm only ever sets them), so
+    notes added or deleted in Anki during review are reflected."""
+    with _confirm_lock:
+        with connection() as db:
+            batch = db.execute("SELECT * FROM bridge_batches WHERE id = ?", (batch_id,)).fetchone()
+            if not batch:
+                raise HTTPException(status_code=404, detail="Preview batch not found.")
+            rows = db.execute("SELECT * FROM bridge_entries WHERE batch_id = ? AND state = 'pending' ORDER BY rowid", (batch_id,)).fetchall()
+        decks = anki_request("deckNamesAndIds")
+        if not isinstance(decks, dict):
+            raise HTTPException(status_code=502, detail="AnkiConnect returned an invalid deck list.")
+        deck_available = batch["deck_name"] in decks
+        if deck_available and rows:
+            duplicates = find_duplicates(batch["deck_name"], batch["language_pair"], [(row["german"], row["other"]) for row in rows], batch["card_type"])
+            with connection() as db:
+                for row, duplicate in zip(rows, duplicates):
+                    # Matching the text skips a row edited since it was read here.
+                    db.execute(
+                        """UPDATE bridge_entries SET duplicate = ?, duplicate_note_id = ?, duplicate_note_fields = ?
+                           WHERE id = ? AND state = 'pending' AND german = ? AND other = ?""",
+                        (*duplicate_columns(duplicate), row["id"], row["german"], row["other"]),
+                    )
+    return {**get_batch(batch_id), "deck_available": deck_available}
 
 
 @app.get("/api/batches/{batch_id}")
