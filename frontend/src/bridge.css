@@ -171,3 +171,25 @@ button.photo:hover { border-color: #8ea48c; background: #f4f7f0; }
 .photo span { text-align: center; padding: 0 16px; }
 .photo-warning { align-items: center; }
 .photo-warning .link-button { min-height: 36px; margin-left: auto; padding: 0 4px; color: inherit; text-decoration: underline; }
+
+/* PC home: pages waiting for review */
+h2 { margin: 0 0 8px; font-size: 15px; font-weight: 650; color: #4d554a; }
+.inbox-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); overflow: hidden; }
+.inbox-list li + li { border-top: 1px solid #efefe8; }
+.inbox-item { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 0; background: none; text-align: left; }
+.inbox-item:hover { background: #f4f7f0; }
+.inbox-item span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.inbox-item b { font-size: 15px; font-weight: 600; }
+.inbox-item small { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.inbox-item svg { flex: none; color: var(--green); }
+.rotate { transform: rotate(-90deg); }
+.inline-link { padding: 0; border: 0; background: none; color: var(--green); font: inherit; font-size: inherit; font-weight: 600; text-decoration: underline; }
+.pc-scan { border: 1px solid var(--line); border-radius: var(--radius); background: white; padding: 0 14px; }
+.pc-scan summary { min-height: 48px; display: flex; align-items: center; cursor: pointer; font-weight: 600; color: var(--green); }
+.pc-scan[open] { padding-bottom: 14px; }
+.photo-compact { height: 160px; min-height: 160px; }
+.review-head > div { flex: 1; min-width: 0; }
+.review-discard { margin-right: -10px; }
+.review-deck { margin-bottom: 12px; }
+.anki-help ol { margin: 6px 0; padding-left: 20px; }
+.anki-help { flex-wrap: wrap; }

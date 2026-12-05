@@ -13,7 +13,10 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+import relay
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("wortkarten.extraction")
@@ -27,6 +30,9 @@ TOKEN_CACHE_SECONDS = 60.0
 API_KEY = os.getenv("EXTRACTION_API_KEY", "")
 ALLOW_UNAUTHENTICATED = os.getenv("ALLOW_UNAUTHENTICATED", "false").lower() == "true"
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))
+# Relay calls a valid session may make per minute (the PC tab polls every 3 s,
+# the phone every 10 s). Each costs a store read; wrong secrets cost none.
+RELAY_CALLS_PER_MINUTE = int(os.getenv("RELAY_CALLS_PER_MINUTE", "120"))
 if ALLOW_UNAUTHENTICATED:
     logger.warning("ALLOW_UNAUTHENTICATED=true: /extract answers without any bearer token. Use only for local testing.")
 MODEL = os.getenv("EXTRACTION_MODEL", "gemini-3.5-flash-lite")
@@ -47,6 +53,8 @@ MAX_TSV_BYTES = 1024 * 1024
 # Multipart overhead on top of the image; larger declared bodies are refused unread.
 MAX_BODY_BYTES = MAX_IMAGE_BYTES + 1024 * 1024
 EXTRACT_PATHS = {"/", "/extract"}
+# Phone uploads to a pairing session: POST /api/sessions/{session_id}/scans.
+SCAN_UPLOAD_PATH = re.compile(r"/api/sessions/([^/]+)/scans")
 UNAUTHENTICATED = "unauthenticated"
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
@@ -130,39 +138,90 @@ _request_times: defaultdict[str, deque] = defaultdict(deque)
 _rate_lock = threading.Lock()
 
 
-def check_rate_limit(request: Request, install: str) -> None:
-    """Limits each install; without auth (local testing only) it limits each client IP."""
-    key = f"install:{install}"
-    if install == UNAUTHENTICATED:
-        # Cloud Run appends the real client address as the LAST entry; earlier
-        # entries are whatever the client sent and must not be trusted.
-        forwarded = request.headers.get("x-forwarded-for", "")
-        key = "ip:" + (forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown"))
+def client_ip(request: Request) -> str:
+    # Cloud Run appends the real client address as the LAST entry; earlier
+    # entries are whatever the client sent and must not be trusted.
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
+
+
+def _recent(key: str, now: float) -> deque:
+    """The key's request times within the last minute. Call with _rate_lock held."""
+    times = _request_times[key]
+    while times and now - times[0] >= 60.0:
+        times.popleft()
+    return times
+
+
+def hit_limit(key: str, limit: int, detail: str = "Rate limit exceeded; retry in a minute.") -> None:
+    """Counts one request for key; 429 once the key had `limit` requests this minute."""
     now = time.monotonic()
     with _rate_lock:
-        times = _request_times[key]
-        while times and now - times[0] >= 60.0:
-            times.popleft()
-        if len(times) >= RATE_LIMIT_PER_MINUTE:
-            raise HTTPException(status_code=429, detail="Rate limit exceeded; retry in a minute.")
+        times = _recent(key, now)
+        if len(times) >= limit:
+            raise HTTPException(status_code=429, detail=detail)
         times.append(now)
+
+
+def check_rate_limit(request: Request, install: str) -> None:
+    """Limits each install; without auth (local testing only) it limits each client IP."""
+    key = f"install:{install}" if install != UNAUTHENTICATED else "ip:" + client_ip(request)
+    hit_limit(key, RATE_LIMIT_PER_MINUTE)
+
+
+def active_installs() -> set[str]:
+    """Install names whose token is currently valid (revoked ones drop out within TOKEN_CACHE_SECONDS)."""
+    tokens = load_tokens()
+    if not tokens and ALLOW_UNAUTHENTICATED:
+        return {UNAUTHENTICATED}
+    return set(tokens.values())
+
+
+def session_auth(request: Request, session_id: str, role: str) -> dict:
+    return relay.authenticate(relay.get_store(), session_id, request.headers.get("authorization", ""), role, active_installs())
+
+
+def check_declared_size(request: Request) -> None:
+    content_length = request.headers.get("content-length", "")
+    if content_length and (not content_length.isdigit() or int(content_length) > MAX_BODY_BYTES):
+        raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
+
+
+# Calls authenticated by a pairing session's secret, and which secret they need.
+SESSION_PATH = re.compile(r"/api/sessions/([^/]+)/(scans|status)(?:/[^/]+)?")
+SESSION_ROLES = {("POST", "scans"): "phone", ("GET", "status"): "phone", ("GET", "scans"): "pc", ("DELETE", "scans"): "pc"}
 
 
 @app.middleware("http")
 async def guard_extract(request: Request, call_next):
     # Runs before FastAPI parses the multipart body, so unauthenticated,
     # oversized, or rate-limited uploads are rejected without being read.
-    extracting = request.method == "POST" and request.url.path in EXTRACT_PATHS
-    if extracting or (request.method == "GET" and request.url.path == "/whoami"):
-        try:
+    path = request.url.path
+    extracting = request.method == "POST" and path in EXTRACT_PATHS
+    session_call = SESSION_PATH.fullmatch(path)
+    role = SESSION_ROLES.get((request.method, session_call.group(2))) if session_call else None
+    upload = bool(session_call) and request.method == "POST" and SCAN_UPLOAD_PATH.fullmatch(path) is not None
+    creating_session = request.method == "POST" and path == "/api/sessions"
+    try:
+        if role:
+            if upload:
+                check_declared_size(request)
+            # The session lookup is a (blocking) store read.
+            session = await run_in_threadpool(session_auth, request, session_call.group(1), role)
+            request.state.session = session
+            request.state.install = session["install"]
+            if upload:
+                check_rate_limit(request, request.state.install)
+            else:
+                hit_limit(f"session:{session_call.group(1)}", RELAY_CALLS_PER_MINUTE)
+        elif extracting or creating_session or (request.method == "GET" and path == "/whoami"):
             request.state.install = require_api_key(request)
             if extracting:
-                content_length = request.headers.get("content-length", "")
-                if content_length and (not content_length.isdigit() or int(content_length) > MAX_BODY_BYTES):
-                    raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
+                check_declared_size(request)
+            if extracting or creating_session:
                 check_rate_limit(request, request.state.install)
-        except HTTPException as exc:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     return await call_next(request)
 
 
@@ -440,24 +499,15 @@ def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[
     return sanitize_tsv("\n".join(lines), columns, max_cell)
 
 
-@app.post("/", include_in_schema=False)
-@app.post("/extract")
-def extract(
-    request: Request,
-    image: UploadFile = File(...),
-    format: str = Form(...),
-    card_type: str = Form("vocabulary"),
-    language_pair: str = Form(""),
-) -> dict:
-    # Auth, body size, and rate limit are enforced by guard_extract. This is a
-    # plain def so the blocking provider call runs in the thread pool.
-    # card_type defaults to vocabulary so bridges that predate it keep working.
-    if format != "tsv":
-        raise HTTPException(status_code=422, detail="Only format=tsv is supported.")
+def run_extraction(image: UploadFile, card_type: str, language_pair: str, install: str) -> tuple[str, int]:
+    """Validates one page photo, has the model read it and returns (tsv, rows_dropped).
+    Blocking: call it from a plain def endpoint so it runs in the thread pool."""
     if card_type not in CARD_TYPES:
         raise HTTPException(status_code=422, detail="card_type must be 'vocabulary' or 'qa'.")
     if card_type == "vocabulary" and language_pair not in LANGUAGE_COLUMNS:
         raise HTTPException(status_code=422, detail="language_pair must be 'en-de' or 'fr-de'.")
+    if card_type == "qa":
+        language_pair = ""
     if image.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=415, detail="image must be image/jpeg, image/png, or image/webp.")
     image_bytes = image.file.read(MAX_IMAGE_BYTES + 1)
@@ -475,6 +525,117 @@ def extract(
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
     logger.info(
         "extract ok install=%s card_type=%s language_pair=%s image_bytes=%d rows=%d dropped=%d seconds=%.1f",
-        request.state.install, card_type, language_pair or "-", len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
+        install, card_type, language_pair or "-", len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
     )
+    return tsv, dropped
+
+
+@app.post("/", include_in_schema=False)
+@app.post("/extract")
+def extract(
+    request: Request,
+    image: UploadFile = File(...),
+    format: str = Form(...),
+    card_type: str = Form("vocabulary"),
+    language_pair: str = Form(""),
+) -> dict:
+    # Auth, body size, and rate limit are enforced by guard_extract. This is a
+    # plain def so the blocking provider call runs in the thread pool.
+    # card_type defaults to vocabulary so clients that predate it keep working.
+    if format != "tsv":
+        raise HTTPException(status_code=422, detail="Only format=tsv is supported.")
+    tsv, dropped = run_extraction(image, card_type, language_pair, request.state.install)
     return {"tsv": tsv, "rows_dropped": dropped}
+
+
+# --- Relay: pairing sessions between the PC tab and the phone (see relay.py) ---
+
+
+@app.post("/api/sessions")
+def create_session(request: Request) -> dict:
+    """The PC tab pairs with the install's token (checked in guard_extract)."""
+    return relay.create_session(relay.get_store(), request.state.install)
+
+
+@app.post("/api/sessions/{session_id}/scans")
+def upload_scan(
+    request: Request,
+    session_id: str,
+    image: UploadFile = File(...),
+    card_type: str = Form("vocabulary"),
+    language_pair: str = Form(""),
+) -> dict:
+    # The phone secret, body size and rate limit are checked in guard_extract.
+    store = relay.get_store()
+    relay.touch(store, session_id, request.state.session, "phone")
+    tsv, dropped = run_extraction(image, card_type, language_pair, request.state.install)
+    scan_id = relay.add_scan(store, session_id, tsv, dropped, card_type, language_pair if card_type == "vocabulary" else "")
+    # Image bytes become unreachable after return; only the TSV is kept.
+    return {"scan_id": scan_id, "rows": tsv.count("\n") - 1, "rows_dropped": dropped}
+
+
+@app.get("/api/sessions/{session_id}/scans")
+def list_scans(request: Request, session_id: str) -> dict:
+    """The PC tab's inbox: pending scans, oldest first."""
+    store = relay.get_store()
+    session = request.state.session  # PC secret checked in guard_extract
+    relay.touch(store, session_id, session, "pc")
+    scans = relay.pending_scans(store, session_id, 20)
+    return {"scans": [relay.scan_payload(scan) for scan in scans], "phone_seen_at": relay.iso(session.get("phone_seen_at"))}
+
+
+@app.delete("/api/sessions/{session_id}/scans/{scan_id}")
+def acknowledge_scan(request: Request, session_id: str, scan_id: str) -> dict:
+    """The PC tab stored the scan; the relay forgets it. PC secret checked in guard_extract."""
+    if not relay.SCAN_ID.fullmatch(scan_id):
+        raise HTTPException(status_code=404, detail="Scan not found.")
+    relay.get_store().delete_scan(session_id, scan_id)
+    return {"ok": True}
+
+
+@app.get("/api/sessions/{session_id}/status")
+def session_status(request: Request, session_id: str) -> dict:
+    """Lets the phone tell whether the PC tab is open."""
+    store = relay.get_store()
+    session = request.state.session  # phone secret checked in guard_extract
+    relay.touch(store, session_id, session, "phone")
+    return {"pc_seen_at": relay.iso(session.get("pc_seen_at")), "install": session["install"]}
+
+
+# --- Website: the built React app (frontend/dist), same origin as the API ---
+
+_here = Path(__file__).resolve().parent
+FRONTEND_DIST = Path(os.getenv("FRONTEND_DIST") or (_here / "static" if (_here / "static").is_dir() else _here.parent / "frontend" / "dist")).resolve()
+# The PC tab talks to AnkiConnect on the same machine; nothing else leaves the origin.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; connect-src 'self' http://127.0.0.1:8765; img-src 'self' blob: data:; "
+    "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    # Pairing secrets live in the URL fragment, which browsers never send; no
+    # referrer keeps even the path from leaking.
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def website(path: str):
+    if path == "api" or path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not found.")
+    index = FRONTEND_DIST / "index.html"
+    if not index.is_file():
+        raise HTTPException(status_code=404, detail="The website is not built (frontend/dist is missing).")
+    if path:
+        candidate = (FRONTEND_DIST / path).resolve()
+        if candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST):
+            # Vite fingerprints everything under assets/.
+            immutable = candidate.is_relative_to(FRONTEND_DIST / "assets")
+            return FileResponse(candidate, headers={"Cache-Control": "public, max-age=31536000, immutable" if immutable else "no-cache"})
+    # Client-side routes (/, /phone) all get the app.
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})

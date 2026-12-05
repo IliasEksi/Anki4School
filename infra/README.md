@@ -63,7 +63,7 @@ Keep `infra/bootstrap/terraform.tfstate*` somewhere safe (it is git-ignored).
 ## Seed the install tokens (one time)
 
 Token values are never stored in Terraform state. The `extraction-api-key`
-secret holds one `<install-name> <token>` line per bridge install and is mounted
+secret holds one `<install-name> <token>` line per install and is mounted
 into the service as a file. Create it out of band with a first install:
 
 ```bash
@@ -124,9 +124,9 @@ terraform plan -var project_id=wortkarten-cloud -var state_bucket=wortkarten-tfs
   the PR author controls) get only the read-only plan service account. Fork PRs
   cannot mint tokens at all.
 - The Cloud Run service is publicly invokable (`roles/run.invoker` public) by
-  design: the desktop bridge calls it from arbitrary home networks. The
-  per-install tokens in the `extraction-api-key` secret are the
-  application-level auth.
+  design: browsers on the PC and phones call it from arbitrary networks. The
+  per-install tokens in the `extraction-api-key` secret, and the pairing-session
+  secrets derived from them, are the application-level auth.
 - Revoke a single install with `cloud/installs.sh remove <name>`. It stops
   working within about a minute, with no restart; other installs are unaffected.
 

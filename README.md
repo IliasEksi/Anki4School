@@ -1,62 +1,57 @@
 # Wortkarten
 
-Wortkarten is a PC bridge with a phone-friendly web interface. The PC receives a page photo from a phone on the same network, sends it in one multimodal request to the configured hosted extraction service, checks the chosen Anki deck for likely duplicates, and adds only confirmed new notes through AnkiConnect. Existing notes are never modified or deleted.
+Wortkarten turns photos of school pages into Anki cards. It's a website, and there is nothing to install besides Anki:
+
+- **On the PC**, open the Wortkarten website in Chrome, Edge or Firefox. That tab is the link to Anki: it talks to AnkiConnect on the same PC, shows the cards for review, flags likely duplicates in the chosen deck, and adds only the cards you confirm. Existing notes are never modified or deleted.
+- **On the phone**, open the pairing link shown on the PC (a QR code) once. After that the phone photographs pages and sends them to the cloud service, which reads them with a multimodal model. The cards then appear in the PC tab. The phone and the PC never connect to each other directly, so it works on any network, mobile data included.
 
 Two kinds of page work:
 
 - **Vocabulary list**: German↔English or German↔French word pairs. Each note (type `Wortkarten Vocabulary`) creates cards in both directions.
 - **Textbook page** (any subject): question → answer cards about the page's key facts, written in the page's own language. Each note (type `Wortkarten Q&A`, fields `Front`/`Back`) creates one card.
 
-## Download and first run
+## First run
 
-The download is a single file: `wortkarten-bridge.exe` on Windows, or `wortkarten-bridge` on Linux. CI builds both from version tags. Release binaries are not currently code-signed.
+1. Install [Anki Desktop](https://apps.ankiweb.net/) and the AnkiConnect add-on: in Anki, **Tools → Add-ons → Get Add-ons**, code `2055492159`, then restart Anki. Keep Anki open while you use Wortkarten.
+2. On the PC, open the Wortkarten address you were given and paste your **access code** (it starts with `wk1-`). It is saved in this browser.
+3. Anki asks whether the website may access it: click **Yes**. Chrome and Edge also ask once whether the site may access devices on your local network: allow it. (Safari can't reach Anki from a website.)
+4. Point the phone's camera at the QR code on the PC and open the link. The phone stays paired.
 
-1. Double-click the executable. A terminal opens and shows whether Anki is reachable and which addresses to use. Keep it open while using the app.
-2. On first run the bridge opens its setup page in the PC's browser (`http://127.0.0.1:8000`). Paste the **access code** you were given by your operator (it starts with `wk1-`) and save. The page confirms the install name the service knows this PC by.
-3. Optionally tick **Let phones on this network connect**, then open one of the network addresses shown on the page or in the terminal on your phone.
+Then photograph a page on the phone, choose what's on it, and tap **Send to the PC**. The page appears on the PC for review. If the PC tab is closed, pages wait in the cloud for up to a day. You can also scan a photo on the PC itself.
 
-There is no file to edit. Settings live in the user's folders (`%LOCALAPPDATA%\Wortkarten` on Windows; `~/.config/Wortkarten` and `~/.local/share/Wortkarten` on Linux) and the access code in the system credential store (Windows Credential Manager, or Secret Service on Linux; a private file in the config folder if neither is available). The setup page, reachable again via the gear icon on the PC, replaces or changes them. A `.env` file from older versions is ignored.
+**Settings** (the gear icon on the PC) replace the access code, pair a phone again (which unpairs the old one), or set an AnkiConnect API key if you protected AnkiConnect with one.
 
-### Phone access and LAN security
+## Privacy
 
-Phone access has no sign-in, as intended for the simple phone workflow. **While it is on, any device that can reach the PC can call the bridge, including attempting to add cards to Anki.** Turn it on only on a trusted private Wi-Fi or your own phone hotspot, keep the host firewall enabled and scoped to that network, and never port-forward the bridge to the internet. Settings, including phone access itself, can only be changed on the PC. AnkiConnect remains on the PC loopback address and is never exposed to the LAN.
+- The user consents before each photo is sent. The service reads the photo in memory to extract the cards and does not store or log it. The model provider receives the image: review its retention and cost terms.
+- The extracted card text is kept in the cloud (Firestore, EU multi-region by default) only until the PC tab collects it, and for at most 24 hours.
+- The PC browser keeps reviewed pages (card text and Anki note ids, for safe retries) in its own storage for 30 days.
+- The phone's pairing secret is in the link's `#` fragment, which browsers never send to a server. Anyone with that link can send pages to your PC, so don't share it; "Pair a phone again" revokes it.
 
-In phone-hotspot mode, turn on the hotspot, connect the PC to it, start the bridge, then open the address shown. On ordinary Wi-Fi, connect both devices to the same private Wi-Fi. If the phone cannot connect, check the PC address, the host firewall, and the hotspot's client-isolation setting.
+## Operators: deploying the service and issuing access codes
 
-## Required services
-
-- Anki Desktop must be installed and running on the PC.
-- Install AnkiConnect in Anki Desktop via **Tools → Add-ons → Get Add-ons**, code `2055492159`, then restart Anki. The bridge uses `http://127.0.0.1:8765` locally.
-- An access code for a hosted multimodal image-to-TSV extraction service. A reference implementation lives in [`cloud/`](cloud/) and deploys to Google Cloud Run (see [cloud/README.md](cloud/README.md)). Model-provider credentials stay server-side, never in the phone app or bridge.
-
-The service contract is described in [extraction-service-contract.md](.github/extraction-service-contract.md). The user must explicitly consent before each photo is sent to the service. Review its provider, retention, privacy, and cost terms before use.
-
-## Operators: cloud extraction service and access codes
-
-The bridge handles AnkiConnect on the PC loopback; all LLM calls happen in the cloud service. Deploy it once:
+All parts run in one Cloud Run service ([`cloud/`](cloud/)): the website, the extraction API and the phone→PC relay. The HTTP contract is in [extraction-service-contract.md](.github/extraction-service-contract.md).
 
 1. Follow the one-time Terraform runbook in [infra/README.md](infra/README.md): bootstrap Workload Identity from `infra/bootstrap/`, seed the `extraction-api-key` secret, and set the GitHub repo variables/secrets it prints.
-2. Push to `main` (or run the **Deploy cloud service** workflow manually). It builds `cloud/`, pushes the image, and points the Terraform-managed Cloud Run service at it.
-3. Issue one access code per install with `PROJECT=<project> cloud/installs.sh add <install-name>` and hand it to that user. `installs.sh remove <install-name>` revokes it within about a minute without affecting other installs; `installs.sh list` shows the install names.
+2. Push to `main` (or run the **Deploy cloud service** workflow manually). It builds the website and the service into one image, pushes it, and points the Terraform-managed Cloud Run service at it.
+3. Issue one access code per user with `PROJECT=<project> cloud/installs.sh add <install-name>`. `installs.sh remove <install-name>` revokes it, and the sessions paired with it, within about a minute; `installs.sh list` shows the install names.
+
+An access code contains the service address, so it only works on the website of that service.
 
 ## Development and tests
 
-The production frontend is built and embedded into the bridge. For source development, use Python 3.11+ and Node.js 20.19+ or 22.12+:
+Python 3.11+ (CI uses 3.12) and Node.js 20.19+ or 22.12+.
 
-- Backend dependencies: `backend/requirements-dev.txt`
-- Frontend dependencies/build: `frontend/package.json`
-- Backend tests: from `backend/`, `.venv/bin/python -m pytest`
-- Frontend production build: from `frontend/`, `npm run build`
-- Run the bridge from source: from `backend/`, `python run_bridge.py`. Set `WORTKARTEN_HOME` to a scratch folder to keep settings, data, and the access code there (in a file) instead of your real user folders and credential store.
-- Standalone build: build the frontend, install `backend/requirements-build.txt`, then run PyInstaller with `backend/wortkarten.spec` from `backend/`.
+```bash
+cd frontend && npm ci && npm test && npm run build
+cd cloud && python -m pip install -r requirements-dev.txt && EXTRACTION_API_KEY=test-key python -m pytest
+```
 
-The standalone build is platform-specific: build on Windows for Windows and Linux for Linux. CI builds both targets on a version tag.
+To run everything locally, start the service with the in-memory relay, then open `http://localhost:8080` on the PC (it serves `frontend/dist`), or use the Vite dev server on `http://127.0.0.1:5173`, which forwards the API to port 8080:
 
-## Workflow and privacy
+```bash
+cd cloud && RELAY_STORE=memory EXTRACTION_API_KEY=test-key GEMINI_API_KEY=<key> uvicorn service:app --port 8080
+cd frontend && npm run dev
+```
 
-1. Scan/select a page, say whether it is a vocabulary list (then pick English↔German or French↔German) or a textbook page, and choose a live Anki deck.
-2. Explicitly consent to send the photo to the hosted model for extraction.
-3. Review/correct the extracted cards. Likely duplicates (the same pair, or the same question and answer) are flagged and skipped by default. A rescan that words a question differently is not caught.
-4. Confirm adding selected new notes. The bridge rechecks duplicates before calling AnkiConnect. Anki schedules the new cards normally; existing review schedules remain unchanged.
-
-The bridge processes image bytes in memory and does not intentionally store or log them. It stores the extracted cards and minimal batch/Anki note IDs for retry handling (in the user's data folder, pruned after 30 days). The hosted model service receives the image, so cloud retention and cost are controlled by that service, not by this local bridge.
+Pair with the access code `wk1-` + base64url of `http://localhost:8080 test-key`. A phone can't open `localhost`, so open the pairing link in a second browser window (with mobile emulation) instead.

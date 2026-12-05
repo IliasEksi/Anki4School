@@ -1,0 +1,9 @@
+# The cloud image is built from the repository root (docker build -f cloud/Dockerfile .)
+# and needs only cloud/ and frontend/.
+**
+!cloud/requirements.txt
+!cloud/service.py
+!cloud/relay.py
+!frontend/
+frontend/node_modules
+frontend/dist

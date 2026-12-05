@@ -5,14 +5,10 @@ __pycache__/
 
 # Local config and runtime data (real .env files must never be committed)
 .env
-*.sqlite3
-backend/data/
 
 # Dependency and build output
 frontend/node_modules/
 frontend/dist/
-backend/build/
-backend/dist/
 
 # Terraform (bootstrap keeps local state; never commit it)
 .terraform/
