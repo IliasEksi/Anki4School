@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Manage per-install access tokens for the Wortkarten extraction service.
 #
-# Each bridge install gets its own token, stored as one "<install-name> <token>"
+# Each install gets its own token, stored as one "<install-name> <token>"
 # line in the extraction-api-key secret. The service re-reads the secret, so no
 # redeploy is needed. Every change adds a new secret version and disables the
 # previous one, so revoked tokens are not left readable in older versions.
@@ -68,7 +68,7 @@ case "$COMMAND" in
     echo
     echo "  $code"
     echo
-    echo "They enter it on the bridge's setup page on their PC."
+    echo "They open the Wortkarten website on their PC and enter it there."
     ;;
   remove)
     require_name

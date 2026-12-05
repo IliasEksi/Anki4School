@@ -1,11 +1,12 @@
-# Cloud extraction service
+# Cloud service
 
-Reference implementation of the hosted image-to-TSV service described in [../.github/extraction-service-contract.md](../.github/extraction-service-contract.md). It is designed to run on **Google Cloud Run**: the PC bridge (`backend/`) calls it over HTTPS with a bearer token; AnkiConnect stays on the PC.
+The whole hosted side of Wortkarten, designed to run on **Google Cloud Run**. The HTTP contract is in [../.github/extraction-service-contract.md](../.github/extraction-service-contract.md). One service serves:
 
-- `POST /` (or `/extract`) with multipart fields `image`, `card_type` (`vocabulary`, the default, or `qa` for question/answer cards from a textbook page), `language_pair` (vocabulary only), `format=tsv`, header `Authorization: Bearer <install token>`, returns `{"tsv": "..."}`.
-- `GET /whoami` with the same header returns `{"install": "<install-name>"}`; the bridge's setup page uses it to check an access code.
+- **The website** (`frontend/`, built into the image as `static/`): `/` is the PC tab, which talks to AnkiConnect on the user's PC; `/phone` is the phone's camera page.
+- **Extraction**: `POST /` (or `/extract`) with multipart fields `image`, `card_type` (`vocabulary`, the default, or `qa` for question/answer cards from a textbook page), `language_pair` (vocabulary only), `format=tsv`, header `Authorization: Bearer <install token>`, returns `{"tsv": "..."}`. `GET /whoami` with the same header returns `{"install": "<install-name>"}`; the PC's setup uses it to check an access code.
+- **The relay** (`relay.py`) between the phone and the PC tab: the PC creates a pairing session with the install token, the phone uploads photos with the session's phone secret, and the PC collects the extracted cards with its own secret. Only the TSV is stored (Firestore, `RELAY_STORE=firestore`), until the PC acknowledges it or for 24 hours; sessions expire after 30 days without use.
 - Model provider: Vertex AI (Gemini) via the Cloud Run service account when `GOOGLE_CLOUD_PROJECT` is set, otherwise the Gemini API via `GEMINI_API_KEY`. Provider credentials never leave the cloud side.
-- The service is stateless, keeps images in memory only, and logs metadata (sizes, row count, latency) — never image bytes.
+- Images stay in memory only. Logs hold metadata (sizes, row count, latency), never image bytes or card text.
 
 ## One-time GCP setup
 
@@ -15,23 +16,23 @@ To use a Gemini API key instead of Vertex AI, create a `gemini-api-key` secret a
 
 ## Deploy
 
-Pushing changes under `cloud/` to `main` triggers `.github/workflows/deploy-cloud.yml` (also runnable manually). The workflow builds and pushes the image and updates the Cloud Run service's image only; everything else (service account, env vars, secrets, limits) is owned by Terraform in `../infra/`. Equivalent manual commands:
+Pushing changes under `cloud/` or `frontend/` to `main` triggers `.github/workflows/deploy-cloud.yml` (also runnable manually). The workflow tests both, builds the website and the service into one image, pushes it and updates the Cloud Run service's image only; everything else (service account, env vars, secrets, limits) is owned by Terraform in `../infra/`. Equivalent manual commands:
 
 ```bash
 TAG=$(git rev-parse --short HEAD)
 gcloud auth configure-docker "$REGION-docker.pkg.dev"
-docker build --tag "$REGION-docker.pkg.dev/$PROJECT/cloud-run-source/wortkarten-extraction:$TAG" cloud
+docker build --tag "$REGION-docker.pkg.dev/$PROJECT/cloud-run-source/wortkarten-extraction:$TAG" -f cloud/Dockerfile .   # from the repository root
 docker push "$REGION-docker.pkg.dev/$PROJECT/cloud-run-source/wortkarten-extraction:$TAG"
 gcloud run services update wortkarten-extraction \
   --image "$REGION-docker.pkg.dev/$PROJECT/cloud-run-source/wortkarten-extraction:$TAG" \
   --region "$REGION" --project "$PROJECT"
 ```
 
-The service is publicly invokable (`roles/run.invoker` bound to `allUsers` in Terraform) because the bridge calls it from arbitrary home networks; the app itself rejects requests without a valid install token (401, or 503 when no tokens are configured).
+The service is publicly invokable (`roles/run.invoker` bound to `allUsers` in Terraform) because browsers call it from arbitrary networks; the app itself authenticates every API call with an install token or a session secret (401, or 503 when no tokens are configured).
 
 ## Installs and access codes
 
-Every bridge install has its own token. The `extraction-api-key` secret holds one `<install-name> <token>` line per install (`#` comments allowed). The service reads it from a mounted file (`TOKENS_FILE`, `/secrets/tokens` on Cloud Run) and re-reads it every 60 seconds, so changes need no redeploy. A secret holding a single bare token, the format before per-install tokens, still works as install `default`.
+Every install (one user's PC browser) has its own token. The `extraction-api-key` secret holds one `<install-name> <token>` line per install (`#` comments allowed). The service reads it from a mounted file (`TOKENS_FILE`, `/secrets/tokens` on Cloud Run) and re-reads it every 60 seconds, so changes need no redeploy. A secret holding a single bare token, the format before per-install tokens, still works as install `default`.
 
 Manage installs with `installs.sh` (needs `gcloud`, `openssl`, `base64`):
 
@@ -41,7 +42,7 @@ PROJECT=wortkarten-cloud ./installs.sh list
 PROJECT=wortkarten-cloud ./installs.sh remove kitchen-laptop
 ```
 
-Each change adds a new secret version and disables the previous one, so a revoked token does not stay readable in old versions. The access code (`wk1-…`) bundles the service URL and the install's token; the user pastes it into the bridge's setup page, which checks it with `/whoami` and stores the token in the PC's credential store. Use install names without personal data: they appear in the service logs (`install=…`), and the rate limit (`RATE_LIMIT_PER_MINUTE`, default 30) applies per install.
+Each change adds a new secret version and disables the previous one, so a revoked token does not stay readable in old versions. The access code (`wk1-…`) bundles the service URL and the install's token; the user pastes it into the website on the PC, which checks it with `/whoami` and keeps the token in that browser's storage. Revoking an install also ends its phone pairings. Use install names without personal data: they appear in the service logs (`install=…`), and the rate limit (`RATE_LIMIT_PER_MINUTE`, default 30) applies per install.
 
 ## Local development
 
@@ -49,12 +50,14 @@ Each change adds a new secret version and disables the previous one, so a revoke
 python -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
 EXTRACTION_API_KEY=test-key .venv/bin/python -m pytest
-PORT=8080 EXTRACTION_API_KEY=test-key GEMINI_API_KEY=<key> .venv/bin/uvicorn service:app --port 8080
+PORT=8080 RELAY_STORE=memory EXTRACTION_API_KEY=test-key GEMINI_API_KEY=<key> .venv/bin/uvicorn service:app --port 8080
 ```
+
+`RELAY_STORE=memory` (the default) keeps the relay in the process: fine for one local process, wrong on Cloud Run, where Terraform sets `firestore`. The website is served from `static/` in the image, or `../frontend/dist` in the repository (`FRONTEND_DIST` overrides it); build it first with `npm run build` in `frontend/`.
 
 Locally, without a token file, the single `EXTRACTION_API_KEY` acts as install `default`. To try several installs, point `TOKENS_FILE` at a file with `<install-name> <token>` lines. Set `ALLOW_UNAUTHENTICATED=true` only for local smoke tests without any token (the service logs a warning at startup when it is set); the rate limit then applies per client IP, taken from the last `X-Forwarded-For` entry.
 
-Requests to `/extract` are checked for the token, a declared body size of at most 13 MiB, and the rate limit (`429` when exceeded) before the upload is parsed. The limit is per instance, so the effective ceiling is higher when Cloud Run scales out.
+Requests to `/extract` and phone uploads (`POST /api/sessions/{id}/scans`) are checked for the token or phone secret, a declared body size of at most 13 MiB, and the rate limit (`429` when exceeded) before the upload is parsed. The limit is per instance, so the effective ceiling is higher when Cloud Run scales out.
 
 ## End-to-end smoke test
 
@@ -69,8 +72,8 @@ the HTTP contract above):
 
 It checks `/health`, then an authenticated `POST /extract`, and fails unless
 the response is valid TSV with at least one card row. Then do one scan
-through the phone UI (photo → consent → preview → add to Anki) to verify the
-bridge and AnkiConnect legs.
+through the website (pair the phone → photo → consent → review on the PC →
+add to Anki) to verify the relay and AnkiConnect legs.
 
 ## Model and provider choice
 
