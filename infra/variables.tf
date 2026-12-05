@@ -76,3 +76,9 @@ variable "vertex_location" {
   type        = string
   default     = "global"
 }
+
+variable "firestore_location" {
+  description = "Firestore location for the relay that holds extracted card text (never images) between the phone and the PC tab, for at most 24 hours. 'eur3' is a multi-region inside the EU."
+  type        = string
+  default     = "eur3"
+}
