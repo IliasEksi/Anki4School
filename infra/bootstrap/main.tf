@@ -90,6 +90,7 @@ locals {
     "roles/artifactregistry.admin",          # image repository and its IAM
     "roles/serviceusage.serviceUsageAdmin",  # enabling APIs
     "roles/iam.workloadIdentityPoolViewer",  # data source for the WIF pool
+    "roles/datastore.owner",                 # Firestore relay database and TTL policies
   ])
 }
 

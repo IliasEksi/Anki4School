@@ -10,6 +10,7 @@ locals {
     "secretmanager.googleapis.com",
     "aiplatform.googleapis.com",
     "logging.googleapis.com",
+    "firestore.googleapis.com",
   ]
 }
 

@@ -12,9 +12,10 @@ resource "google_cloud_run_v2_service" "extraction" {
 
     timeout = "120s"
 
-    # Each extraction holds a worker for several seconds of model latency; a
-    # low per-instance concurrency makes Cloud Run scale out instead of queueing.
-    max_instance_request_concurrency = 10
+    # Extractions hold a worker for several seconds of model latency, while the
+    # PC tab's inbox polls are short. Polls run on the event loop; extractions
+    # use the thread pool, so a moderate concurrency still scales out early.
+    max_instance_request_concurrency = 40
 
     scaling {
       max_instance_count = 10
@@ -94,16 +95,9 @@ resource "google_cloud_run_v2_service" "extraction" {
         mount_path = "/secrets"
       }
 
-      # Transitional: images from before the token file only read this env var.
-      # The current image prefers TOKENS_FILE. Remove once the new image is live.
       env {
-        name = "EXTRACTION_API_KEY"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.extraction_api_key.secret_id
-            version = "latest"
-          }
-        }
+        name  = "RELAY_STORE"
+        value = "firestore"
       }
     }
 
@@ -123,11 +117,12 @@ resource "google_cloud_run_v2_service" "extraction" {
     ignore_changes = [template[0].containers[0].image]
   }
 
-  depends_on = [google_project_service.enabled]
+  depends_on = [google_project_service.enabled, google_firestore_database.relay]
 }
 
-# The bridge calls the service from arbitrary home networks with a bearer
-# token, so unauthenticated invocation at the GCP level is required.
+# The website, the PC tab and phones call the service from arbitrary networks
+# and authenticate in the app (install token, session secrets), so
+# unauthenticated invocation at the GCP level is required.
 resource "google_cloud_run_v2_service_iam_binding" "extraction_public" {
   project  = google_cloud_run_v2_service.extraction.project
   location = google_cloud_run_v2_service.extraction.location

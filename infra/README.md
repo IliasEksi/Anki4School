@@ -54,8 +54,11 @@ gcloud projects get-iam-policy wortkarten-cloud \
   --flatten=bindings --filter="bindings.members:wortkarten-deploy@" --format="value(bindings.role)"
 ```
 
-Keep `infra/bootstrap/terraform.tfstate*` somewhere safe (it is git-ignored);
-after the first CI apply of the main module this directory is never used again.
+Re-apply the bootstrap the same way whenever `deploy_roles` changes. The
+Firestore relay added `roles/datastore.owner`: apply the bootstrap **before**
+merging the change that adds `firestore.tf`, or the CI apply fails.
+
+Keep `infra/bootstrap/terraform.tfstate*` somewhere safe (it is git-ignored).
 
 ## Seed the install tokens (one time)
 
@@ -147,3 +150,12 @@ global endpoint does **not** keep workbook photos in the EU.
 For EU data residency, set `vertex_location = "europe-west3"` (or `""`, which
 means the region) together with an `extraction_model` that is served in that
 region, e.g. `gemini-2.5-flash`.
+
+## Relay storage (Firestore)
+
+The phone uploads a page photo; the service extracts the cards and keeps the
+card text (never the image) in Firestore until the PC tab collects it, for at
+most 24 hours. Pairing sessions expire after 30 days without use. Both expire
+through TTL policies on `expires_at` (`firestore.tf`); TTL deletion can lag by
+up to a day after expiry. `firestore_location` defaults to `eur3`, an EU
+multi-region.

@@ -9,6 +9,13 @@ resource "google_project_iam_member" "run_aiplatform" {
   member  = "serviceAccount:${google_service_account.run.email}"
 }
 
+# The relay keeps pairing sessions and pending scans in Firestore.
+resource "google_project_iam_member" "run_datastore" {
+  project = var.project_id
+  role    = "roles/datastore.user"
+  member  = "serviceAccount:${google_service_account.run.email}"
+}
+
 # The CI deploy identity (created by infra/bootstrap) may act as the run SA
 # so it can attach it to the Cloud Run service.
 data "google_service_account" "deploy" {
