@@ -35,6 +35,9 @@ SCAN_LIFETIME = timedelta(hours=24)
 SEEN_WRITE_INTERVAL = timedelta(seconds=30)
 # A phone cannot pile up more pages than this before the PC collects them.
 MAX_PENDING_SCANS = 50
+# Pairing sessions one install keeps; creating another ends the least recently
+# used one (its PC tab pairs again by itself, its phone must scan the new code).
+MAX_SESSIONS_PER_INSTALL = 5
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 SCAN_ID = re.compile(r"[0-9a-f]{32}")
 ROLES = ("pc", "phone")
@@ -75,6 +78,15 @@ class MemoryStore:
             if session_id in self._sessions:
                 self._sessions[session_id].update(copy.deepcopy(fields))
 
+    def list_sessions(self, install: str) -> list[dict]:
+        with self._lock:
+            return [{**copy.deepcopy(data), "id": session_id} for session_id, data in self._sessions.items() if data["install"] == install]
+
+    def delete_session(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+            self._scans.pop(session_id, None)
+
     def add_scan(self, session_id: str, scan_id: str, data: dict) -> None:
         with self._lock:
             self._scans.setdefault(session_id, {})[scan_id] = copy.deepcopy(data)
@@ -111,6 +123,16 @@ class FirestoreStore:
     def update_session(self, session_id: str, fields: dict) -> None:
         self._session(session_id).update(fields)
 
+    def list_sessions(self, install: str) -> list[dict]:
+        from google.cloud.firestore_v1.base_query import FieldFilter
+
+        query = self._db.collection("sessions").where(filter=FieldFilter("install", "==", install))
+        return [{**snapshot.to_dict(), "id": snapshot.id} for snapshot in query.stream()]
+
+    def delete_session(self, session_id: str) -> None:
+        # Its pending scans stay until their own TTL (24 h); nothing can read them.
+        self._session(session_id).delete()
+
     def add_scan(self, session_id: str, scan_id: str, data: dict) -> None:
         self._session(session_id).collection("scans").document(scan_id).create(data)
 
@@ -143,10 +165,15 @@ def get_store():
 
 
 def create_session(store, install: str) -> dict:
+    # Keep at most MAX_SESSIONS_PER_INSTALL live sessions, so a token holder
+    # cannot pile up session documents: end the least recently used ones.
+    now = utcnow()
+    live = sorted((session for session in store.list_sessions(install) if session["expires_at"] > now), key=lambda session: session["expires_at"])
+    for session in live[: max(0, len(live) - MAX_SESSIONS_PER_INSTALL + 1)]:
+        store.delete_session(session["id"])
     session_id = uuid.uuid4().hex
     pc_secret = secrets.token_urlsafe(32)
     phone_secret = secrets.token_urlsafe(32)
-    now = utcnow()
     store.create_session(
         session_id,
         {

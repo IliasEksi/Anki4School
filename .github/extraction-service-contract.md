@@ -46,6 +46,7 @@ The phone cannot reach the PC, so pages travel through the service. All relay en
 | `GET /api/sessions/{id}/status` | phone secret | `{"pc_seen_at", "install"}`, so the phone can tell whether the PC tab is open. |
 
 - `session_id` and `scan_id` are 32 lowercase hex characters. The service stores only SHA-256 digests of the secrets.
+- Limits (`429`, checked before any store read where possible): a client IP gets 20 failed relay authentications per minute, after which every relay call from it is refused for the rest of that minute; a session gets 120 calls per minute; phone uploads count against the install's rate limit. An install keeps at most 5 sessions: creating a sixth ends the least recently used one (its PC tab pairs again by itself; its phone must scan the new code).
 - The PC shows the phone link `{BASE}/phone#<session_id>.<phone_secret>` as a QR code. The secret is in the fragment, which browsers never send.
 - Pending scans (TSV only; images are never stored) expire 24 hours after upload. Sessions expire 30 days after the PC or phone last used them.
 - The PC tab polls `GET …/scans` every few seconds while visible and treats a scan id it already stored as already received, so delivery is at-least-once and safe to repeat.

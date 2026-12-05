@@ -30,6 +30,12 @@ TOKEN_CACHE_SECONDS = 60.0
 API_KEY = os.getenv("EXTRACTION_API_KEY", "")
 ALLOW_UNAUTHENTICATED = os.getenv("ALLOW_UNAUTHENTICATED", "false").lower() == "true"
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))
+# Relay calls authenticated by a session secret. Every one costs a Firestore
+# read before the secret can be checked, so a client IP gets only a few failed
+# attempts per minute, and a valid session a bounded number of calls (the PC
+# tab polls every 3 s, the phone every 10 s).
+RELAY_FAILURES_PER_MINUTE = int(os.getenv("RELAY_FAILURES_PER_MINUTE", "20"))
+RELAY_CALLS_PER_MINUTE = int(os.getenv("RELAY_CALLS_PER_MINUTE", "120"))
 if ALLOW_UNAUTHENTICATED:
     logger.warning("ALLOW_UNAUTHENTICATED=true: /extract answers without any bearer token. Use only for local testing.")
 MODEL = os.getenv("EXTRACTION_MODEL", "gemini-3.5-flash-lite")
@@ -135,22 +141,60 @@ _request_times: defaultdict[str, deque] = defaultdict(deque)
 _rate_lock = threading.Lock()
 
 
-def check_rate_limit(request: Request, install: str) -> None:
-    """Limits each install; without auth (local testing only) it limits each client IP."""
-    key = f"install:{install}"
-    if install == UNAUTHENTICATED:
-        # Cloud Run appends the real client address as the LAST entry; earlier
-        # entries are whatever the client sent and must not be trusted.
-        forwarded = request.headers.get("x-forwarded-for", "")
-        key = "ip:" + (forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown"))
+def client_ip(request: Request) -> str:
+    # Cloud Run appends the real client address as the LAST entry; earlier
+    # entries are whatever the client sent and must not be trusted.
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
+
+
+def _recent(key: str, now: float) -> deque:
+    """The key's request times within the last minute. Call with _rate_lock held."""
+    times = _request_times[key]
+    while times and now - times[0] >= 60.0:
+        times.popleft()
+    return times
+
+
+def _forget_idle(key: str) -> None:
+    """Drops an empty window so keys don't pile up. Call with _rate_lock held."""
+    if key in _request_times and not _request_times[key]:
+        del _request_times[key]
+
+
+def hit_limit(key: str, limit: int, detail: str = "Rate limit exceeded; retry in a minute.") -> None:
+    """Counts one request for key; 429 once the key had `limit` requests this minute."""
     now = time.monotonic()
     with _rate_lock:
-        times = _request_times[key]
-        while times and now - times[0] >= 60.0:
-            times.popleft()
-        if len(times) >= RATE_LIMIT_PER_MINUTE:
-            raise HTTPException(status_code=429, detail="Rate limit exceeded; retry in a minute.")
+        times = _recent(key, now)
+        if len(times) >= limit:
+            raise HTTPException(status_code=429, detail=detail)
         times.append(now)
+
+
+def check_rate_limit(request: Request, install: str) -> None:
+    """Limits each install; without auth (local testing only) it limits each client IP."""
+    key = f"install:{install}" if install != UNAUTHENTICATED else "ip:" + client_ip(request)
+    hit_limit(key, RATE_LIMIT_PER_MINUTE)
+
+
+def relay_session(request: Request, session_id: str, role: str) -> dict:
+    """session_auth, guarded so that guessing session ids or secrets stays cheap:
+    a client IP with too many recent failures is refused before any store read."""
+    failures = "relay-failures:" + client_ip(request)
+    now = time.monotonic()
+    with _rate_lock:
+        blocked = len(_recent(failures, now)) >= RELAY_FAILURES_PER_MINUTE
+        _forget_idle(failures)
+    if blocked:
+        raise HTTPException(status_code=429, detail="Too many failed attempts; retry in a minute.")
+    try:
+        return session_auth(request, session_id, role)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            with _rate_lock:
+                _recent(failures, now).append(now)
+        raise
 
 
 def active_installs() -> set[str]:
@@ -171,22 +215,33 @@ def check_declared_size(request: Request) -> None:
         raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
 
 
+# Calls authenticated by a pairing session's secret, and which secret they need.
+SESSION_PATH = re.compile(r"/api/sessions/([^/]+)/(scans|status)(?:/[^/]+)?")
+SESSION_ROLES = {("POST", "scans"): "phone", ("GET", "status"): "phone", ("GET", "scans"): "pc", ("DELETE", "scans"): "pc"}
+
+
 @app.middleware("http")
 async def guard_extract(request: Request, call_next):
     # Runs before FastAPI parses the multipart body, so unauthenticated,
     # oversized, or rate-limited uploads are rejected without being read.
     path = request.url.path
     extracting = request.method == "POST" and path in EXTRACT_PATHS
-    upload = SCAN_UPLOAD_PATH.fullmatch(path) if request.method == "POST" else None
+    session_call = SESSION_PATH.fullmatch(path)
+    role = SESSION_ROLES.get((request.method, session_call.group(2))) if session_call else None
+    upload = bool(session_call) and request.method == "POST" and SCAN_UPLOAD_PATH.fullmatch(path) is not None
     creating_session = request.method == "POST" and path == "/api/sessions"
     try:
-        if upload:
-            check_declared_size(request)
+        if role:
+            if upload:
+                check_declared_size(request)
             # The session lookup is a (blocking) store read.
-            session = await run_in_threadpool(session_auth, request, upload.group(1), "phone")
+            session = await run_in_threadpool(relay_session, request, session_call.group(1), role)
             request.state.session = session
             request.state.install = session["install"]
-            check_rate_limit(request, request.state.install)
+            if upload:
+                check_rate_limit(request, request.state.install)
+            else:
+                hit_limit(f"session:{session_call.group(1)}", RELAY_CALLS_PER_MINUTE)
         elif extracting or creating_session or (request.method == "GET" and path == "/whoami"):
             request.state.install = require_api_key(request)
             if extracting:
@@ -551,7 +606,7 @@ def upload_scan(
 def list_scans(request: Request, session_id: str) -> dict:
     """The PC tab's inbox: pending scans, oldest first."""
     store = relay.get_store()
-    session = session_auth(request, session_id, "pc")
+    session = request.state.session  # PC secret checked in guard_extract
     relay.touch(store, session_id, session, "pc")
     scans = relay.pending_scans(store, session_id, 20)
     return {"scans": [relay.scan_payload(scan) for scan in scans], "phone_seen_at": relay.iso(session.get("phone_seen_at"))}
@@ -559,8 +614,7 @@ def list_scans(request: Request, session_id: str) -> dict:
 
 @app.delete("/api/sessions/{session_id}/scans/{scan_id}")
 def acknowledge_scan(request: Request, session_id: str, scan_id: str) -> dict:
-    """The PC tab stored the scan; the relay forgets it."""
-    session_auth(request, session_id, "pc")
+    """The PC tab stored the scan; the relay forgets it. PC secret checked in guard_extract."""
     if not relay.SCAN_ID.fullmatch(scan_id):
         raise HTTPException(status_code=404, detail="Scan not found.")
     relay.get_store().delete_scan(session_id, scan_id)
@@ -571,7 +625,7 @@ def acknowledge_scan(request: Request, session_id: str, scan_id: str) -> dict:
 def session_status(request: Request, session_id: str) -> dict:
     """Lets the phone tell whether the PC tab is open."""
     store = relay.get_store()
-    session = session_auth(request, session_id, "phone")
+    session = request.state.session  # phone secret checked in guard_extract
     relay.touch(store, session_id, session, "phone")
     return {"pc_seen_at": relay.iso(session.get("pc_seen_at")), "install": session["install"]}
 

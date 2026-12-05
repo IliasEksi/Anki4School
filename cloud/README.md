@@ -59,6 +59,8 @@ Locally, without a token file, the single `EXTRACTION_API_KEY` acts as install `
 
 Requests to `/extract` and phone uploads (`POST /api/sessions/{id}/scans`) are checked for the token or phone secret, a declared body size of at most 13 MiB, and the rate limit (`429` when exceeded) before the upload is parsed. The limit is per instance, so the effective ceiling is higher when Cloud Run scales out.
 
+Relay calls authenticated by a session secret read Firestore before the secret can be checked, so they are limited too, per instance: an IP with `RELAY_FAILURES_PER_MINUTE` (default 20) failed attempts in the last minute is refused before any read, and each session gets `RELAY_CALLS_PER_MINUTE` (default 120) calls. An install keeps at most 5 pairing sessions; a new one ends the least recently used.
+
 ## End-to-end smoke test
 
 After any deploy, model change, or token rotation, run the full HTTP path once

@@ -174,6 +174,53 @@ def test_bad_uploads_store_nothing(client):
     assert inbox(client, session).json()["scans"] == []
 
 
+def test_guessing_sessions_is_cut_off_before_the_store_is_read(client, store, monkeypatch):
+    monkeypatch.setattr(service, "RELAY_FAILURES_PER_MINUTE", 3)
+    session = pair(client)
+    reads = []
+    original = store.get_session
+    monkeypatch.setattr(store, "get_session", lambda session_id: reads.append(session_id) or original(session_id))
+    for _ in range(3):
+        guess = client.get(f"/api/sessions/{'0' * 32}/scans", headers=bearer("guess"))
+        assert guess.status_code == 401
+    assert len(reads) == 3
+    # The fourth attempt from that address is refused without touching the store,
+    # even with the right secret...
+    blocked = inbox(client, session)
+    assert blocked.status_code == 429 and len(reads) == 3
+    assert upload(client, session).status_code == 429
+    # ...while another address is unaffected.
+    other = client.get(f"/api/sessions/{session['session_id']}/scans", headers={**bearer(session["pc_secret"]), "X-Forwarded-For": "203.0.113.9"})
+    assert other.status_code == 200
+
+
+def test_a_session_has_a_call_budget(client, monkeypatch):
+    monkeypatch.setattr(service, "RELAY_CALLS_PER_MINUTE", 3)
+    session = pair(client)
+    other = pair(client, "bbb222")
+    for _ in range(3):
+        assert inbox(client, session).status_code == 200
+    assert inbox(client, session).status_code == 429
+    status = client.get(f"/api/sessions/{session['session_id']}/status", headers=bearer(session["phone_secret"]))
+    assert status.status_code == 429
+    assert inbox(client, other).status_code == 200
+
+
+def test_an_install_keeps_a_bounded_number_of_sessions(client, store, monkeypatch):
+    monkeypatch.setattr(relay, "MAX_SESSIONS_PER_INSTALL", 2)
+    first = pair(client)
+    second = pair(client)
+    other_install = pair(client, "bbb222")
+    # Using the first session makes the second the least recently used.
+    store._sessions[second["session_id"]]["expires_at"] -= timedelta(days=1)
+    third = pair(client)
+    assert inbox(client, second).status_code == 401
+    assert inbox(client, first).status_code == 200
+    assert inbox(client, third).status_code == 200
+    assert inbox(client, other_install).status_code == 200
+    assert len(store.list_sessions("lena-laptop")) == 2
+
+
 @pytest.fixture
 def site(monkeypatch, tmp_path):
     (tmp_path / "assets").mkdir()
