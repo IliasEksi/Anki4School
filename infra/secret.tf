@@ -41,3 +41,32 @@ resource "google_secret_manager_secret_iam_member" "model_api_key_run_accessor" 
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.run.email}"
 }
+
+# Key that signs the relay's pairing secrets (see cloud/relay.py). Like the
+# tokens, the value is created out of band and never stored in Terraform state.
+# Replacing it unpairs every PC tab and phone.
+resource "google_secret_manager_secret" "relay_signing_key" {
+  project   = var.project_id
+  secret_id = "relay-signing-key"
+  labels    = { service = var.service_name }
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.enabled]
+}
+
+# The secret was created (with its first version) before this resource existed,
+# so Cloud Run never references a secret without a value. See infra/README.md.
+import {
+  to = google_secret_manager_secret.relay_signing_key
+  id = "projects/${var.project_id}/secrets/relay-signing-key"
+}
+
+resource "google_secret_manager_secret_iam_member" "relay_signing_key_run_accessor" {
+  project   = google_secret_manager_secret.relay_signing_key.project
+  secret_id = google_secret_manager_secret.relay_signing_key.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.run.email}"
+}

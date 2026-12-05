@@ -75,6 +75,21 @@ After that, manage installs and print their access codes with
 `cloud/installs.sh` (see [cloud/README.md](../cloud/README.md#installs-and-access-codes)).
 An existing secret holding one bare token keeps working as install `default`.
 
+## Seed the relay signing key (one time)
+
+The relay derives the phone's and PC tab's pairing secrets from a server key,
+so it can reject a wrong secret without reading Firestore. Create the secret
+with its value before Terraform first applies `secret.tf` (which imports it):
+
+```bash
+openssl rand -base64 48 | tr -d '\n' | gcloud secrets create relay-signing-key \
+  --project=wortkarten-cloud --replication-policy=automatic --data-file=-
+```
+
+To rotate it, add a new version (`gcloud secrets versions add relay-signing-key
+--data-file=-`) and redeploy. This unpairs every PC tab and phone: PC tabs pair
+again by themselves, phones must scan the new code.
+
 ## CI
 
 - `GCP_PROJECT_ID` must be set as a repository **variable** (Settings →

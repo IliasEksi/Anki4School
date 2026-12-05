@@ -99,6 +99,16 @@ resource "google_cloud_run_v2_service" "extraction" {
         name  = "RELAY_STORE"
         value = "firestore"
       }
+
+      env {
+        name = "RELAY_SIGNING_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.relay_signing_key.secret_id
+            version = "latest"
+          }
+        }
+      }
     }
 
     volumes {
@@ -117,7 +127,7 @@ resource "google_cloud_run_v2_service" "extraction" {
     ignore_changes = [template[0].containers[0].image]
   }
 
-  depends_on = [google_project_service.enabled, google_firestore_database.relay]
+  depends_on = [google_project_service.enabled, google_firestore_database.relay, google_secret_manager_secret_iam_member.relay_signing_key_run_accessor]
 }
 
 # The website, the PC tab and phones call the service from arbitrary networks
