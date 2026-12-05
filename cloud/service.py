@@ -30,11 +30,8 @@ TOKEN_CACHE_SECONDS = 60.0
 API_KEY = os.getenv("EXTRACTION_API_KEY", "")
 ALLOW_UNAUTHENTICATED = os.getenv("ALLOW_UNAUTHENTICATED", "false").lower() == "true"
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))
-# Relay calls authenticated by a session secret. Every one costs a Firestore
-# read before the secret can be checked, so a client IP gets only a few failed
-# attempts per minute, and a valid session a bounded number of calls (the PC
-# tab polls every 3 s, the phone every 10 s).
-RELAY_FAILURES_PER_MINUTE = int(os.getenv("RELAY_FAILURES_PER_MINUTE", "20"))
+# Relay calls a valid session may make per minute (the PC tab polls every 3 s,
+# the phone every 10 s). Each costs a store read; wrong secrets cost none.
 RELAY_CALLS_PER_MINUTE = int(os.getenv("RELAY_CALLS_PER_MINUTE", "120"))
 if ALLOW_UNAUTHENTICATED:
     logger.warning("ALLOW_UNAUTHENTICATED=true: /extract answers without any bearer token. Use only for local testing.")
@@ -156,12 +153,6 @@ def _recent(key: str, now: float) -> deque:
     return times
 
 
-def _forget_idle(key: str) -> None:
-    """Drops an empty window so keys don't pile up. Call with _rate_lock held."""
-    if key in _request_times and not _request_times[key]:
-        del _request_times[key]
-
-
 def hit_limit(key: str, limit: int, detail: str = "Rate limit exceeded; retry in a minute.") -> None:
     """Counts one request for key; 429 once the key had `limit` requests this minute."""
     now = time.monotonic()
@@ -176,25 +167,6 @@ def check_rate_limit(request: Request, install: str) -> None:
     """Limits each install; without auth (local testing only) it limits each client IP."""
     key = f"install:{install}" if install != UNAUTHENTICATED else "ip:" + client_ip(request)
     hit_limit(key, RATE_LIMIT_PER_MINUTE)
-
-
-def relay_session(request: Request, session_id: str, role: str) -> dict:
-    """session_auth, guarded so that guessing session ids or secrets stays cheap:
-    a client IP with too many recent failures is refused before any store read."""
-    failures = "relay-failures:" + client_ip(request)
-    now = time.monotonic()
-    with _rate_lock:
-        blocked = len(_recent(failures, now)) >= RELAY_FAILURES_PER_MINUTE
-        _forget_idle(failures)
-    if blocked:
-        raise HTTPException(status_code=429, detail="Too many failed attempts; retry in a minute.")
-    try:
-        return session_auth(request, session_id, role)
-    except HTTPException as exc:
-        if exc.status_code == 401:
-            with _rate_lock:
-                _recent(failures, now).append(now)
-        raise
 
 
 def active_installs() -> set[str]:
@@ -235,7 +207,7 @@ async def guard_extract(request: Request, call_next):
             if upload:
                 check_declared_size(request)
             # The session lookup is a (blocking) store read.
-            session = await run_in_threadpool(relay_session, request, session_call.group(1), role)
+            session = await run_in_threadpool(session_auth, request, session_call.group(1), role)
             request.state.session = session
             request.state.install = session["install"]
             if upload:

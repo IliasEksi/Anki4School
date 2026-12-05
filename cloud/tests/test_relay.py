@@ -61,8 +61,9 @@ def test_creating_a_session_needs_the_install_token(client, store):
     assert set(session) == {"session_id", "pc_secret", "phone_secret"}
     stored = store.get_session(session["session_id"])
     assert stored["install"] == "lena-laptop"
-    # Only digests are stored, never the secrets themselves.
+    # The secrets are derived from the session id with the server key, never stored.
     assert session["pc_secret"] not in str(stored) and session["phone_secret"] not in str(stored)
+    assert session["pc_secret"] != session["phone_secret"]
 
 
 def test_phone_scan_reaches_the_pc_inbox_until_acknowledged(client):
@@ -174,24 +175,36 @@ def test_bad_uploads_store_nothing(client):
     assert inbox(client, session).json()["scans"] == []
 
 
-def test_guessing_sessions_is_cut_off_before_the_store_is_read(client, store, monkeypatch):
-    monkeypatch.setattr(service, "RELAY_FAILURES_PER_MINUTE", 3)
+def test_wrong_or_made_up_secrets_never_read_the_store(client, store, monkeypatch):
     session = pair(client)
     reads = []
     original = store.get_session
     monkeypatch.setattr(store, "get_session", lambda session_id: reads.append(session_id) or original(session_id))
-    for _ in range(3):
-        guess = client.get(f"/api/sessions/{'0' * 32}/scans", headers=bearer("guess"))
-        assert guess.status_code == 401
-    assert len(reads) == 3
-    # The fourth attempt from that address is refused without touching the store,
-    # even with the right secret...
-    blocked = inbox(client, session)
-    assert blocked.status_code == 429 and len(reads) == 3
-    assert upload(client, session).status_code == 429
-    # ...while another address is unaffected.
-    other = client.get(f"/api/sessions/{session['session_id']}/scans", headers={**bearer(session["pc_secret"]), "X-Forwarded-For": "203.0.113.9"})
-    assert other.status_code == 200
+    attempts = [
+        (session["session_id"], "guess"),                    # real session, wrong secret
+        (session["session_id"], session["phone_secret"]),   # the other role's secret
+        ("0" * 32, session["pc_secret"]),                    # made-up session
+    ]
+    for session_id, secret in attempts:
+        assert client.get(f"/api/sessions/{session_id}/scans", headers=bearer(secret)).status_code == 401
+    assert reads == []
+    assert inbox(client, session).status_code == 200
+    assert reads == [session["session_id"]]
+
+
+def test_secrets_depend_on_the_signing_key(client, monkeypatch):
+    session = pair(client)
+    assert inbox(client, session).status_code == 200
+    monkeypatch.setattr(relay, "_signing_key", b"k" * 32)  # the key was changed
+    assert inbox(client, session).status_code == 401
+
+
+def test_cloud_run_without_a_signing_key_refuses_to_pair(client, monkeypatch):
+    monkeypatch.setattr(relay, "_signing_key", None)
+    monkeypatch.delenv("RELAY_SIGNING_KEY", raising=False)
+    monkeypatch.setenv("K_SERVICE", "wortkarten-extraction")
+    response = client.post("/api/sessions", headers=bearer("aaa111"))
+    assert response.status_code == 503 and "RELAY_SIGNING_KEY" in response.json()["detail"]
 
 
 def test_a_session_has_a_call_budget(client, monkeypatch):
