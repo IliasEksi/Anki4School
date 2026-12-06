@@ -193,3 +193,18 @@ h2 { margin: 0 0 8px; font-size: 15px; font-weight: 650; color: #4d554a; }
 .review-deck { margin-bottom: 12px; }
 .anki-help ol { margin: 6px 0; padding-left: 20px; }
 .anki-help { flex-wrap: wrap; }
+
+/* Several page photos, sent together in reading order. */
+.pages { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+.page { position: relative; aspect-ratio: 3 / 4; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: #ecece5; }
+.page img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.page .photo-remove { top: 4px; right: 4px; width: 32px; height: 32px; }
+.page-number { position: absolute; top: 6px; left: 6px; min-width: 24px; height: 24px; padding: 0 6px; display: grid; place-items: center; border-radius: 12px; background: rgba(20, 25, 20, .7); color: white; font-size: 13px; font-weight: 700; }
+.page-move { position: absolute; bottom: 4px; left: 4px; right: 4px; display: flex; justify-content: space-between; }
+.page-move button { width: 32px; height: 32px; display: grid; place-items: center; border: 0; border-radius: 50%; background: rgba(20, 25, 20, .6); color: white; }
+.page-move button:disabled { opacity: .3; }
+.page-warning { position: absolute; bottom: 40px; left: 4px; right: 4px; display: flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 8px; background: #fff4d6; color: #7a5600; font-size: 12px; }
+.page-warning .link-button { min-height: 24px; padding: 0; color: inherit; text-decoration: underline; font-size: 12px; }
+.page-preparing, .page-add { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; border-style: dashed; border-width: 2px; border-color: #c9d2c2; background: #fafbf6; color: var(--green); font-size: 13px; }
+.page-add > button:first-child { display: flex; flex-direction: column; align-items: center; gap: 4px; border: 0; background: none; color: inherit; font-weight: 600; }
+.page-add .link-button { min-height: 28px; font-size: 12px; }

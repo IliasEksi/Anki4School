@@ -8,7 +8,7 @@ import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, listD
 import { closeBatch, confirmBatch, createBatch, editEntry, IndexedDbBatchStore, pruneHistory, recheckBatch, setBatchDeck, type Batch, type ConfirmResult, type Entry } from './batches';
 import { CardError } from './cards';
 import { ackScan, CloudError, createSession, decodeAccessCode, extractOnPc, loadPcConfig, phoneLink, pollScans, savePcConfig, whoami, type PcConfig } from './cloud';
-import { Banner, message, ModeSwitch, pairName, PhotoPicker, plural, stored, store, timeAgo, useMode, usePhoto } from './ui';
+import { Banner, message, ModeSwitch, pairName, PhotoPicker, plural, stored, store, timeAgo, useMode, usePhotos } from './ui';
 
 const DECK_KEY = 'wortkarten-deck-name';
 const ANKI_POLL_MS = 5000;
@@ -164,7 +164,7 @@ export default function PcApp() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const { cardType, languagePair, mode, chooseMode } = useMode();
-  const photo = usePhoto(setError);
+  const photos = usePhotos(setError);
 
   const configRef = useRef(config);
   configRef.current = config;
@@ -402,12 +402,12 @@ export default function PcApp() {
   }
 
   async function scanOnPc() {
-    if (!config || !photo.file || !consent) return;
+    if (!config || !photos.files.length || !consent) return;
     setBusy(true); setError(''); setNotice('');
     try {
-      const scan = await extractOnPc(config.token, photo.file, cardType, languagePair);
+      const scan = await extractOnPc(config.token, photos.files, cardType, languagePair);
       const created = await createBatch(batchStore, scan, deckName, 'pc');
-      await photo.choose(); setConsent(false);
+      photos.clear(); setConsent(false);
       await loadBatches();
       await openBatch(created.id);
     } catch (caught) {
@@ -507,7 +507,7 @@ export default function PcApp() {
             return <li key={item.id}>
               <button className="inbox-item" onClick={() => void openBatch(item.id)}>
                 <span>
-                  <b>{plural(item.entries.length, qa ? 'card' : 'word')} · {qa ? 'Textbook page' : `${pairName(item.language_pair)} ↔ German`}</b>
+                  <b>{plural(item.entries.length, qa ? 'card' : 'word')} · {qa ? 'Textbook page' : `${pairName(item.language_pair)} ↔ German`}{(item.pages ?? 1) > 1 ? ` · ${item.pages} pages` : ''}</b>
                   <small>{item.source === 'phone' ? 'From the phone' : 'From this PC'} · {timeAgo(item.created_at)} · {item.deck_name || 'no deck chosen'}{pendingCount(item) < item.entries.length ? ` · ${pendingCount(item)} left` : ''}</small>
                 </span>
                 <ChevronDown size={18} className="rotate"/>
@@ -530,16 +530,16 @@ export default function PcApp() {
       </div>
 
       <details className="pc-scan">
-        <summary>Or scan a photo on this PC</summary>
+        <summary>Or scan photos on this PC</summary>
         <div className="scan">
-          <PhotoPicker photo={photo} busy={busy} onPhone={false}/>
+          <PhotoPicker photos={photos} busy={busy} onPhone={false}/>
           <ModeSwitch mode={mode} onChange={chooseMode} disabled={busy}/>
-          {photo.file && <label className="check-row">
+          {photos.files.length > 0 && <label className="check-row">
             <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
-            <span><b>Send this photo to {window.location.host}</b><small>Used once to read the page, then discarded.</small></span>
+            <span><b>Send {photos.files.length === 1 ? 'this photo' : `these ${photos.files.length} photos`} to {window.location.host}</b><small>Used once to read the {photos.files.length === 1 ? 'page' : 'pages'}, then discarded.</small></span>
           </label>}
-          <button className="button-primary" onClick={() => void scanOnPc()} disabled={!photo.file || !consent || busy}>
-            {busy ? <><LoaderCircle size={20} className="spin"/> Reading the page…</> : <><ScanLine size={20}/> {cardType === 'qa' ? 'Make cards' : 'Find words'}</>}
+          <button className="button-primary" onClick={() => void scanOnPc()} disabled={!photos.files.length || photos.preparing || !consent || busy}>
+            {busy ? <><LoaderCircle size={20} className="spin"/> {photos.files.length > 1 ? `Reading ${photos.files.length} pages…` : 'Reading the page…'}</> : <><ScanLine size={20}/> {cardType === 'qa' ? 'Make cards' : 'Find words'}</>}
           </button>
         </div>
       </details>
@@ -563,7 +563,7 @@ export default function PcApp() {
         <button className="icon-button" onClick={() => void leaveBatch(false)} disabled={adding} aria-label="Back"><ArrowLeft size={22}/></button>
         <div>
           <h1>{plural(current.entries.length, noun)} found</h1>
-          <small>{qa ? 'Textbook page' : `${other} ↔ German`} · {current.source === 'phone' ? 'from the phone' : 'from this PC'}{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}{current.rows_dropped ? ` · ${current.rows_dropped} unreadable rows skipped` : ''}{waiting ? ` · ${waiting} more waiting` : ''}</small>
+          <small>{qa ? 'Textbook page' : `${other} ↔ German`}{(current.pages ?? 1) > 1 ? ` · ${current.pages} pages` : ''} · {current.source === 'phone' ? 'from the phone' : 'from this PC'}{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}{current.rows_dropped ? ` · ${current.rows_dropped} unreadable rows skipped` : ''}{waiting ? ` · ${waiting} more waiting` : ''}</small>
         </div>
         <button className="icon-button review-discard" onClick={() => { if (window.confirm('Discard this page? Cards already added stay in Anki.')) void leaveBatch(true); }} disabled={adding} aria-label="Discard this page" title="Discard this page"><Trash2 size={20}/></button>
       </div>

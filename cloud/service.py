@@ -50,8 +50,14 @@ THINKING_LEVEL = os.getenv("THINKING_LEVEL", "medium").strip().upper()
 MEDIA_RESOLUTION = os.getenv("MEDIA_RESOLUTION", "high").strip().upper()
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_TSV_BYTES = 1024 * 1024
-# Multipart overhead on top of the image; larger declared bodies are refused unread.
-MAX_BODY_BYTES = MAX_IMAGE_BYTES + 1024 * 1024
+# One request may carry several consecutive pages, read together in one model call.
+MAX_PAGES = 6
+# Each extra page gives the provider this much more time, up to MAX_PROVIDER_TIMEOUT_MS.
+EXTRA_PAGE_TIMEOUT_MS = 15_000
+MAX_PROVIDER_TIMEOUT_MS = max(PROVIDER_TIMEOUT_MS, 180_000)
+# All pages plus multipart overhead, under Cloud Run's 32 MiB request limit;
+# larger declared bodies are refused unread.
+MAX_BODY_BYTES = 30 * 1024 * 1024
 EXTRACT_PATHS = {"/", "/extract"}
 # Phone uploads to a pairing session: POST /api/sessions/{session_id}/scans.
 SCAN_UPLOAD_PATH = re.compile(r"/api/sessions/([^/]+)/scans")
@@ -184,7 +190,11 @@ def session_auth(request: Request, session_id: str, role: str) -> dict:
 def check_declared_size(request: Request) -> None:
     content_length = request.headers.get("content-length", "")
     if content_length and (not content_length.isdigit() or int(content_length) > MAX_BODY_BYTES):
-        raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
+        raise HTTPException(status_code=413, detail="The photos must be at most 30 MB together.")
+
+
+def provider_timeout_ms(pages: int) -> int:
+    return min(PROVIDER_TIMEOUT_MS + EXTRA_PAGE_TIMEOUT_MS * (pages - 1), MAX_PROVIDER_TIMEOUT_MS)
 
 
 # Calls authenticated by a pairing session's secret, and which secret they need.
@@ -257,9 +267,17 @@ def card_schema(card_type: str, language_pair: str) -> dict:
     }
 
 
-def build_prompt(card_type: str, language_pair: str) -> str:
+def build_prompt(card_type: str, language_pair: str, pages: int = 1) -> str:
     first, second = card_keys(card_type, language_pair)
     output = (
+        (
+            f"The {pages} images are {pages} consecutive pages, in this order. Treat them as one document: "
+            "read every page, list the cards in reading order across the pages, join an entry or sentence "
+            "that continues across a page break into one card, and never repeat a card.\n"
+            if pages > 1
+            else ""
+        )
+        +
         "Respond with ONLY a JSON object, no prose and no markdown fences, of the form\n"
         f'{{"cards": [{{"{first}": "...", "{second}": "..."}}, ...]}}\n'
         "List the cards in the reading order of the page. Every value must be non-empty, "
@@ -326,7 +344,7 @@ def resolve_provider() -> str:
     return provider
 
 
-def gemini_config(schema: dict | None):
+def gemini_config(schema: dict | None, timeout_ms: int | None = None):
     """Generation config for Gemini 3. No temperature: Gemini 3 is tuned for the
     default, and 3.5+ models ignore (later reject) a custom one."""
     from google.genai import types
@@ -339,21 +357,25 @@ def gemini_config(schema: dict | None):
         options["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING_LEVEL)
     if MEDIA_RESOLUTION:
         options["media_resolution"] = f"MEDIA_RESOLUTION_{MEDIA_RESOLUTION}"
+    if timeout_ms is not None:
+        options["http_options"] = types.HttpOptions(timeout=timeout_ms)
     return types.GenerateContentConfig(**options)
 
 
-def call_provider(image: bytes, content_type: str, prompt: str, schema: dict | None = None) -> str:
+def call_provider(images: list[tuple[bytes, str]], prompt: str, schema: dict | None = None) -> str:
+    """images: (bytes, content type) per page, in reading order."""
     provider = resolve_provider()
+    timeout_ms = provider_timeout_ms(len(images))
     if provider == "openai":
-        return call_openai_compatible(image, content_type, prompt)
+        return call_openai_compatible(images, prompt, timeout_ms)
     client = get_provider_client(provider)
     from google.genai import types
 
     try:
         response = client.models.generate_content(
             model=MODEL,
-            contents=[types.Part.from_bytes(data=image, mime_type=content_type), prompt],
-            config=gemini_config(schema),
+            contents=[*(types.Part.from_bytes(data=data, mime_type=mime) for data, mime in images), prompt],
+            config=gemini_config(schema, timeout_ms),
         )
     except Exception as exc:
         logger.warning("provider call failed: %r", exc)
@@ -364,10 +386,9 @@ def call_provider(image: bytes, content_type: str, prompt: str, schema: dict | N
     return text
 
 
-def call_openai_compatible(image: bytes, content_type: str, prompt: str) -> str:
+def call_openai_compatible(images: list[tuple[bytes, str]], prompt: str, timeout_ms: int = PROVIDER_TIMEOUT_MS) -> str:
     """Calls any OpenAI-compatible /chat/completions endpoint (DashScope/Qwen,
     OpenRouter, vLLM, OpenAI, ...) with the image inlined as a data URI."""
-    data_uri = f"data:{content_type};base64,{base64.b64encode(image).decode('ascii')}"
     payload = {
         "model": MODEL,
         "temperature": 0.0,
@@ -376,7 +397,10 @@ def call_openai_compatible(image: bytes, content_type: str, prompt: str) -> str:
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    *(
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}}
+                        for data, mime in images
+                    ),
                 ],
             }
         ],
@@ -386,7 +410,7 @@ def call_openai_compatible(image: bytes, content_type: str, prompt: str) -> str:
             MODEL_BASE_URL + "/chat/completions",
             json=payload,
             headers={"Authorization": f"Bearer {MODEL_API_KEY}"},
-            timeout=PROVIDER_TIMEOUT_MS / 1000,
+            timeout=timeout_ms / 1000,
         )
     except httpx.HTTPError as exc:
         logger.warning("provider call failed: %r", exc)
@@ -413,7 +437,7 @@ def get_provider_client(provider: str):
         return _provider_client
     from google.genai import Client, types
 
-    http_options = types.HttpOptions(timeout=PROVIDER_TIMEOUT_MS)
+    http_options = types.HttpOptions(timeout=MAX_PROVIDER_TIMEOUT_MS)
     if provider == "vertex":
         _provider_client = Client(vertexai=True, project=VERTEX_PROJECT, location=VERTEX_LOCATION, http_options=http_options)
     else:
@@ -499,8 +523,9 @@ def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[
     return sanitize_tsv("\n".join(lines), columns, max_cell)
 
 
-def run_extraction(image: UploadFile, card_type: str, language_pair: str, install: str) -> tuple[str, int]:
-    """Validates one page photo, has the model read it and returns (tsv, rows_dropped).
+def run_extraction(request: Request, images: list[UploadFile], card_type: str, language_pair: str) -> tuple[str, int]:
+    """Validates the page photos (consecutive pages, in order), has the model read
+    them together and returns (tsv, rows_dropped).
     Blocking: call it from a plain def endpoint so it runs in the thread pool."""
     if card_type not in CARD_TYPES:
         raise HTTPException(status_code=422, detail="card_type must be 'vocabulary' or 'qa'.")
@@ -508,24 +533,31 @@ def run_extraction(image: UploadFile, card_type: str, language_pair: str, instal
         raise HTTPException(status_code=422, detail="language_pair must be 'en-de' or 'fr-de'.")
     if card_type == "qa":
         language_pair = ""
-    if image.content_type not in ALLOWED_IMAGE_TYPES:
-        raise HTTPException(status_code=415, detail="image must be image/jpeg, image/png, or image/webp.")
-    image_bytes = image.file.read(MAX_IMAGE_BYTES + 1)
-    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
-        raise HTTPException(status_code=413, detail="The image must be between 1 byte and 12 MB.")
+    if not 1 <= len(images) <= MAX_PAGES:
+        raise HTTPException(status_code=422, detail=f"Send between 1 and {MAX_PAGES} page photos.")
+    pages: list[tuple[bytes, str]] = []
+    for image in images:
+        if image.content_type not in ALLOWED_IMAGE_TYPES:
+            raise HTTPException(status_code=415, detail="image must be image/jpeg, image/png, or image/webp.")
+        image_bytes = image.file.read(MAX_IMAGE_BYTES + 1)
+        if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Each image must be between 1 byte and 12 MB.")
+        pages.append((image_bytes, image.content_type))
+    install = request.state.install
+    # guard_extract counted the request once; every further page counts too.
+    for _ in range(len(pages) - 1):
+        check_rate_limit(request, install)
     started = time.monotonic()
     try:
-        raw = call_provider(
-            image_bytes, image.content_type, build_prompt(card_type, language_pair), card_schema(card_type, language_pair)
-        )
+        raw = call_provider(pages, build_prompt(card_type, language_pair, len(pages)), card_schema(card_type, language_pair))
         tsv, dropped = model_output_to_tsv(raw, card_type, language_pair)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
     logger.info(
-        "extract ok install=%s card_type=%s language_pair=%s image_bytes=%d rows=%d dropped=%d seconds=%.1f",
-        install, card_type, language_pair or "-", len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
+        "extract ok install=%s card_type=%s language_pair=%s pages=%d image_bytes=%d rows=%d dropped=%d seconds=%.1f",
+        install, card_type, language_pair or "-", len(pages), sum(len(data) for data, _ in pages), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
     )
     return tsv, dropped
 
@@ -534,7 +566,7 @@ def run_extraction(image: UploadFile, card_type: str, language_pair: str, instal
 @app.post("/extract")
 def extract(
     request: Request,
-    image: UploadFile = File(...),
+    image: list[UploadFile] = File(...),
     format: str = Form(...),
     card_type: str = Form("vocabulary"),
     language_pair: str = Form(""),
@@ -544,8 +576,8 @@ def extract(
     # card_type defaults to vocabulary so clients that predate it keep working.
     if format != "tsv":
         raise HTTPException(status_code=422, detail="Only format=tsv is supported.")
-    tsv, dropped = run_extraction(image, card_type, language_pair, request.state.install)
-    return {"tsv": tsv, "rows_dropped": dropped}
+    tsv, dropped = run_extraction(request, image, card_type, language_pair)
+    return {"tsv": tsv, "rows_dropped": dropped, **({"pages": len(image)} if len(image) > 1 else {})}
 
 
 # --- Relay: pairing sessions between the PC tab and the phone (see relay.py) ---
@@ -561,17 +593,18 @@ def create_session(request: Request) -> dict:
 def upload_scan(
     request: Request,
     session_id: str,
-    image: UploadFile = File(...),
+    image: list[UploadFile] = File(...),
     card_type: str = Form("vocabulary"),
     language_pair: str = Form(""),
 ) -> dict:
     # The phone secret, body size and rate limit are checked in guard_extract.
     store = relay.get_store()
     relay.touch(store, session_id, request.state.session, "phone")
-    tsv, dropped = run_extraction(image, card_type, language_pair, request.state.install)
-    scan_id = relay.add_scan(store, session_id, tsv, dropped, card_type, language_pair if card_type == "vocabulary" else "")
+    tsv, dropped = run_extraction(request, image, card_type, language_pair)
+    pages = len(image)
+    scan_id = relay.add_scan(store, session_id, tsv, dropped, card_type, language_pair if card_type == "vocabulary" else "", pages)
     # Image bytes become unreachable after return; only the TSV is kept.
-    return {"scan_id": scan_id, "rows": tsv.count("\n") - 1, "rows_dropped": dropped}
+    return {"scan_id": scan_id, "rows": tsv.count("\n") - 1, "rows_dropped": dropped, "pages": pages}
 
 
 @app.get("/api/sessions/{session_id}/scans")

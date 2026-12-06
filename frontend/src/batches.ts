@@ -27,13 +27,15 @@ export type Batch = {
   status: 'preview' | 'adding' | 'uncertain' | 'completed';
   source: 'phone' | 'pc';
   rows_dropped: number;
+  // How many page photos were read together; absent on batches from before multi-page scans.
+  pages?: number;
   created_at: string;
   // Set when the user is done with the page (added or discarded it).
   closed: boolean;
   entries: Entry[];
 };
 export type ConfirmResult = { id: string; status: 'added' | 'duplicate' | 'duplicate_or_failed'; note_id: number | null };
-export type Scan = { id: string; tsv: string; card_type: CardType; language_pair: Pair | ''; rows_dropped?: number; created_at?: string | null };
+export type Scan = { id: string; tsv: string; card_type: CardType; language_pair: Pair | ''; rows_dropped?: number; pages?: number; created_at?: string | null };
 
 export interface BatchStore {
   get(id: string): Promise<Batch | undefined>;
@@ -121,6 +123,7 @@ export async function createBatch(store: BatchStore, scan: Scan, deckName: strin
       status: 'preview',
       source,
       rows_dropped: scan.rows_dropped ?? 0,
+      pages: scan.pages ?? 1,
       created_at: scan.created_at || new Date().toISOString(),
       closed: false,
       entries: pairs.map(([german, other]) => ({ id: newId(), german, other, ...duplicateColumns(null), state: 'pending', anki_note_id: null })),

@@ -4,7 +4,8 @@
 # page photo, without assuming any specific model provider.
 #
 # Usage:
-#   ./smoke.sh <service-url> <bearer-token> <image-file> [en-de|fr-de|qa]
+#   ./smoke.sh <service-url> <bearer-token> <image-file>[,<image-file>...] [en-de|fr-de|qa]
+# Several comma-separated images are sent as consecutive pages of one request.
 # en-de/fr-de extract a vocabulary list; qa makes question/answer cards from a
 # textbook page.
 # <service-url> may be the base URL or include /extract.
@@ -14,7 +15,7 @@ set -euo pipefail
 
 URL="${1:?usage: smoke.sh <service-url> <bearer-token> <image-file> [en-de|fr-de|qa]}"
 TOKEN="${2:?missing bearer token}"
-IMAGE="${3:?missing image file (jpg/png/webp)}"
+IMAGES="${3:?missing image file (jpg/png/webp)}"
 PAIR="${4:-en-de}"
 
 BASE="${URL%/}"
@@ -23,7 +24,12 @@ BASE="${BASE%/extract}"
 
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 
-[[ -f "$IMAGE" ]] || fail "image file not found: $IMAGE"
+IMAGE_FIELDS=()
+IFS=',' read -ra IMAGE_LIST <<< "$IMAGES"
+for IMAGE in "${IMAGE_LIST[@]}"; do
+  [[ -f "$IMAGE" ]] || fail "image file not found: $IMAGE"
+  IMAGE_FIELDS+=(-F "image=@$IMAGE")
+done
 
 echo "== health"
 HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/health")" || fail "could not reach $BASE/health"
@@ -36,10 +42,10 @@ else
   CARD_FIELDS=(-F "card_type=vocabulary" -F "language_pair=$PAIR")
 fi
 
-echo "== extract ($PAIR)"
+echo "== extract ($PAIR, ${#IMAGE_LIST[@]} page(s))"
 TSV="$(curl -sS -w '\n%{http_code}' -X POST "$BASE/extract" \
   -H "Authorization: Bearer $TOKEN" \
-  -F "image=@$IMAGE" "${CARD_FIELDS[@]}" -F "format=tsv")" || fail "request to /extract failed"
+  "${IMAGE_FIELDS[@]}" "${CARD_FIELDS[@]}" -F "format=tsv")" || fail "request to /extract failed"
 HTTP_CODE="${TSV##*$'\n'}"
 BODY="${TSV%$'\n'*}"
 [[ "$HTTP_CODE" == "200" ]] || fail "/extract returned $HTTP_CODE: $BODY"

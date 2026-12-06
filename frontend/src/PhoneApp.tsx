@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react';
 import { BookOpen, LoaderCircle, QrCode, RefreshCw, Send } from 'lucide-react';
 import { CloudError, loadPhonePairing, savePhonePairing, sessionStatus, takePairingFromUrl, uploadScan, type PhonePairing } from './cloud';
-import { Banner, message, ModeSwitch, PhotoPicker, plural, timeAgo, useMode, usePhoto } from './ui';
+import { Banner, message, ModeSwitch, PhotoPicker, plural, timeAgo, useMode, usePhotos } from './ui';
 
 const STATUS_POLL_MS = 10_000;
 // The PC tab refreshes its "seen" time at most every 30 s while it is open.
@@ -23,7 +23,7 @@ export default function PhoneApp() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const { cardType, languagePair, mode, chooseMode } = useMode();
-  const photo = usePhoto(setError);
+  const photos = usePhotos(setError);
 
   function forget(reason: string) {
     savePhonePairing(null);
@@ -51,14 +51,15 @@ export default function PhoneApp() {
   }, [pairing]);
 
   async function send() {
-    if (!pairing || !photo.file || !consent) return;
+    if (!pairing || !photos.files.length || !consent) return;
+    const pages = photos.files.length;
     setBusy(true); setError(''); setNotice('');
     try {
-      const result = await uploadScan(pairing, photo.file, cardType, languagePair);
+      const result = await uploadScan(pairing, photos.files, cardType, languagePair);
       const noun = cardType === 'qa' ? 'card' : 'word';
       const pcOpen = pcSeenAt && Date.now() - Date.parse(pcSeenAt) < PC_ONLINE_MS;
-      setNotice(`${plural(result.rows, noun)} sent to the PC. ${pcOpen ? 'Review and add them there.' : 'They wait there until you open Wortkarten on the PC (up to a day).'}`);
-      await photo.choose();
+      setNotice(`${plural(result.rows, noun)} from ${plural(pages, 'page')} sent to the PC. ${pcOpen ? 'Review and add them there.' : 'They wait there until you open Wortkarten on the PC (up to a day).'}`);
+      photos.clear();
       setConsent(false);
       window.scrollTo({ top: 0 });
     } catch (caught) {
@@ -87,15 +88,15 @@ export default function PhoneApp() {
           </section>
         : <section className="scan">
             {pcSeenAt !== null && !pcOnline && <div className="alert alert-warning" role="status"><span>Wortkarten isn't open on the PC{pcSeenAt ? ` (last seen ${timeAgo(pcSeenAt)})` : ''}. You can keep scanning: pages wait for the PC for up to a day.</span></div>}
-            <PhotoPicker photo={photo} busy={busy} onPhone/>
+            <PhotoPicker photos={photos} busy={busy} onPhone/>
             <div className="settings-grid"><ModeSwitch mode={mode} onChange={chooseMode} disabled={busy}/></div>
-            {photo.file && <label className="check-row">
+            {photos.files.length > 0 && <label className="check-row">
               <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
-              <span><b>Send this photo to {window.location.host}</b><small>Used once to read the page, then discarded. Only the cards are kept until the PC collects them.</small></span>
+              <span><b>Send {photos.files.length === 1 ? 'this photo' : `these ${photos.files.length} photos`} to {window.location.host}</b><small>Used once to read the {photos.files.length === 1 ? 'page' : 'pages'}, then discarded. Only the cards are kept until the PC collects them.</small></span>
             </label>}
             <Banner error={error} notice={notice} onClose={() => { setError(''); setNotice(''); }}/>
-            <button className="button-primary" onClick={() => void send()} disabled={!photo.file || !consent || busy}>
-              {busy ? <><LoaderCircle size={20} className="spin"/> Reading the page…</> : <><Send size={20}/> Send to the PC</>}
+            <button className="button-primary" onClick={() => void send()} disabled={!photos.files.length || photos.preparing || !consent || busy}>
+              {busy ? <><LoaderCircle size={20} className="spin"/> {photos.files.length > 1 ? `Reading ${photos.files.length} pages…` : 'Reading the page…'}</> : <><Send size={20}/> Send to the PC</>}
             </button>
           </section>}
     </main>
