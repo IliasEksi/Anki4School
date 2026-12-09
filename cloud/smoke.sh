@@ -4,18 +4,20 @@
 # page photo, without assuming any specific model provider.
 #
 # Usage:
-#   ./smoke.sh <service-url> <bearer-token> <image-file> [en-de|fr-de|qa]
-# en-de/fr-de extract a vocabulary list; qa makes question/answer cards from a
-# textbook page.
+#   ./smoke.sh <service-url> <bearer-token> <image-file> [<language-pair>] [vocabulary|textbook]
+# <language-pair> is <learned>-<translation>: en-de (default), fr-de, ru-de, fr-en, ru-en.
+# vocabulary (default) reads a vocabulary list; textbook picks the words a
+# language textbook page teaches.
 # <service-url> may be the base URL or include /extract.
 # Exit codes: 0 = both checks passed, 1 = a check failed (details printed).
 
 set -euo pipefail
 
-URL="${1:?usage: smoke.sh <service-url> <bearer-token> <image-file> [en-de|fr-de|qa]}"
+URL="${1:?usage: smoke.sh <service-url> <bearer-token> <image-file> [<language-pair>] [vocabulary|textbook]}"
 TOKEN="${2:?missing bearer token}"
 IMAGE="${3:?missing image file (jpg/png/webp)}"
 PAIR="${4:-en-de}"
+CARD_TYPE="${5:-vocabulary}"
 
 BASE="${URL%/}"
 [[ "$BASE" == */extract ]] || BASE="$BASE"
@@ -30,13 +32,9 @@ HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/health")" || fail "c
 [[ "$HTTP_CODE" == "200" ]] || fail "health returned $HTTP_CODE"
 echo "  ok ($HTTP_CODE)"
 
-if [[ "$PAIR" == "qa" ]]; then
-  CARD_FIELDS=(-F "card_type=qa")
-else
-  CARD_FIELDS=(-F "card_type=vocabulary" -F "language_pair=$PAIR")
-fi
+CARD_FIELDS=(-F "card_type=$CARD_TYPE" -F "language_pair=$PAIR")
 
-echo "== extract ($PAIR)"
+echo "== extract ($PAIR, $CARD_TYPE)"
 TSV="$(curl -sS -w '\n%{http_code}' -X POST "$BASE/extract" \
   -H "Authorization: Bearer $TOKEN" \
   -F "image=@$IMAGE" "${CARD_FIELDS[@]}" -F "format=tsv")" || fail "request to /extract failed"

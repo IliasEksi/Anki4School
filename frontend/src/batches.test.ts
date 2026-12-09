@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { closeBatch, confirmBatch, createBatch, editEntry, MemoryBatchStore, pruneHistory, recheckBatch, setBatchDeck, type Scan } from './batches';
 import { AnkiError, createDeck, findDuplicates } from './anki';
-import { existingNote, fakeAnki } from './test/fakeAnki';
+import { existingNote, fakeAnki, languageNote } from './test/fakeAnki';
+import { CardError } from './cards';
 
 let store: MemoryBatchStore;
 let scanCount = 0;
@@ -33,10 +34,10 @@ describe('confirm', () => {
     expect(fake.calls.addNotes).toHaveLength(1);
     const note = fake.calls.addNotes[0][0] as { deckName: string; fields: Record<string, string>; options: unknown; tags: string[] };
     expect(note.deckName).toBe('Study::English');
-    expect(note.fields).toMatchObject({ German: 'der Baum', English: 'the tree', French: '', LanguagePair: 'English', WortkartenID: tree });
+    expect(note.fields).toEqual({ Word: 'the tree', Translation: 'der Baum', Language: 'English', TranslationLanguage: 'German', WortkartenID: tree });
     expect(note.options).toEqual({ allowDuplicate: true });
     expect(note.tags).toEqual(['wortkarten', 'en-de']);
-    expect(fake.calls.createModel.map((model) => model.modelName)).toEqual(['Wortkarten Vocabulary']);
+    expect(fake.calls.createModel.map((model) => model.modelName)).toEqual(['Wortkarten Language']);
 
     // Replaying the confirmation finds the note by its WortkartenID instead of adding it again.
     const again = await confirmBatch(store, fake.anki, batch.id, [tree]);
@@ -98,7 +99,7 @@ describe('confirm', () => {
   });
 
   it('refuses a note type with incompatible fields', async () => {
-    const fake = fakeAnki({ models: ['Wortkarten Vocabulary'] });
+    const fake = fakeAnki({ models: ['Wortkarten Language'] });
     const original = fake.anki;
     const anki: typeof original = async (action, params, timeout) => action === 'modelFieldNames' ? ['German', 'English'] : original(action, params, timeout);
     const batch = await preview(anki, 'German\tEnglish\nder Baum\tthe tree\n');
@@ -106,36 +107,55 @@ describe('confirm', () => {
   });
 });
 
-describe('textbook pages', () => {
-  const QA = 'Front\tBack\nWas ist Photosynthese?\tDie Umwandlung von Lichtenergie in chemische Energie.\nWann begann der Erste Weltkrieg?\t1914\n';
-
-  it('makes question/answer notes with their own note type', async () => {
+describe('textbook pages and languages', () => {
+  it('makes Russian → English notes from a textbook page, with the language names in the note', async () => {
     const fake = fakeAnki();
-    const batch = await preview(fake.anki, QA, { card_type: 'qa', language_pair: '' });
-    expect(batch.card_type).toBe('qa');
-    expect(batch.language_pair).toBe('');
+    const batch = await preview(fake.anki, 'English\tRussian\nmilk\tмолоко́\nto do\tделать / сделать\n', { card_type: 'textbook', language_pair: 'ru-en' });
+    expect(batch.card_type).toBe('textbook');
+    expect(batch.entries.map((entry) => [entry.translation, entry.word])).toEqual([['milk', 'молоко́'], ['to do', 'делать / сделать']]);
     const ids = batch.entries.map((entry) => entry.id);
-    const result = await confirmBatch(store, fake.anki, batch.id, ids);
-    expect(result.results.map((row) => row.status)).toEqual(['added', 'added']);
-    expect(fake.calls.createModel.map((model) => model.modelName)).toEqual(['Wortkarten Q&A']);
-    expect(fake.calls.createModel[0].inOrderFields).toEqual(['Front', 'Back', 'WortkartenID']);
+    await confirmBatch(store, fake.anki, batch.id, ids);
     const note = fake.calls.addNotes[0][0] as { modelName: string; fields: Record<string, string>; tags: string[] };
-    expect(note.modelName).toBe('Wortkarten Q&A');
-    expect(note.fields).toEqual({ Front: 'Was ist Photosynthese?', Back: 'Die Umwandlung von Lichtenergie in chemische Energie.', WortkartenID: ids[0] });
-    expect(note.tags).toEqual(['wortkarten', 'qa']);
+    expect(note.modelName).toBe('Wortkarten Language');
+    expect(note.fields).toEqual({ Word: 'молоко́', Translation: 'milk', Language: 'Russian', TranslationLanguage: 'English', WortkartenID: ids[0] });
+    expect(note.tags).toEqual(['wortkarten', 'ru-en']);
 
-    // The same page again: both cards are now in the deck.
-    const again = await preview(fake.anki, QA, { card_type: 'qa', language_pair: '' });
-    expect(again.entries.map((entry) => entry.duplicate)).toEqual([true, true]);
+    // The same words without stress marks are already in the deck now.
+    const again = await preview(fake.anki, 'English\tRussian\nmilk\tмолоко\n', { card_type: 'textbook', language_pair: 'ru-en' });
+    expect(again.entries[0].duplicate).toBe(true);
   });
 
   it('escapes HTML in card text', async () => {
     const fake = fakeAnki();
-    const batch = await preview(fake.anki, 'Front\tBack\nIst 2 < 3?\tJa & ja\n', { card_type: 'qa', language_pair: '' });
+    const batch = await preview(fake.anki, 'German\tFrench\nja & nein\tle <b>\n', { language_pair: 'fr-de' });
     await confirmBatch(store, fake.anki, batch.id, [batch.entries[0].id]);
     const note = fake.calls.addNotes[0][0] as { fields: Record<string, string> };
-    expect(note.fields.Front).toBe('Ist 2 &lt; 3?');
-    expect(note.fields.Back).toBe('Ja &amp; ja');
+    expect(note.fields.Translation).toBe('ja &amp; nein');
+    expect(note.fields.Word).toBe('le &lt;b&gt;');
+  });
+
+  it('finds duplicates in new-type notes', async () => {
+    const fake = fakeAnki({ notes: new Map([[3, languageNote(3, 'молоко', 'Milch')]]) });
+    const batch = await preview(fake.anki, 'German\tRussian\nMilch\tмолоко\nBrot\tхлеб\n', { card_type: 'textbook', language_pair: 'ru-de' });
+    expect(batch.entries.map((entry) => entry.duplicate)).toEqual([true, false]);
+  });
+
+  it('refuses scans of the removed Q&A type and unknown pairs', async () => {
+    await expect(createBatch(store, scan('Front\tBack\nQ?\tA\n', { card_type: 'qa', language_pair: '' }), 'Default', 'phone')).rejects.toThrow(CardError);
+    await expect(createBatch(store, scan('English\tEnglish\na\tb\n', { language_pair: 'en-en' }), 'Default', 'phone')).rejects.toThrow(CardError);
+    expect(await store.list()).toEqual([]);
+  });
+
+  it('upgrades pages stored by the previous version', async () => {
+    const entry = { id: 'e1', german: 'der Baum', other: 'the tree', duplicate: false, duplicate_note_id: null, duplicate_note_fields: {}, state: 'pending', anki_note_id: null };
+    const base = { deck_name: 'Default', status: 'preview', source: 'phone', rows_dropped: 0, created_at: new Date().toISOString(), closed: false };
+    await store.put({ ...base, id: 'old-vocab', card_type: 'vocabulary', language_pair: 'en-de', entries: [entry] } as never);
+    await store.put({ ...base, id: 'old-qa', card_type: 'qa', language_pair: '', entries: [{ ...entry, german: 'Q?', other: 'A' }] } as never);
+    const vocab = (await store.get('old-vocab'))!;
+    expect(vocab.entries[0]).toMatchObject({ translation: 'der Baum', word: 'the tree' });
+    expect(vocab.entries[0]).not.toHaveProperty('german');
+    expect(vocab.closed).toBe(false);
+    expect((await store.get('old-qa'))!.closed).toBe(true);
   });
 });
 
@@ -149,12 +169,6 @@ describe('review', () => {
     expect((await editEntry(store, fake.anki, batch.id, id, ' das Haus ', 'the house')).duplicate).toBe(true);
     await expect(editEntry(store, fake.anki, batch.id, id, '  ', 'x')).rejects.toThrow(/Both sides/);
     await expect(editEntry(store, fake.anki, batch.id, id, 'das Haus', 'a'.repeat(301))).rejects.toThrow(/at most 300/);
-  });
-
-  it('question cards may be longer than vocabulary cells', async () => {
-    const fake = fakeAnki();
-    const qa = await preview(fake.anki, 'Front\tBack\nQ?\tshort\n', { card_type: 'qa', language_pair: '' });
-    await expect(editEntry(store, fake.anki, qa.id, qa.entries[0].id, 'Q?', 'a'.repeat(450))).resolves.toBeTruthy();
   });
 
   it('follows changes made in Anki while reviewing', async () => {
@@ -214,7 +228,7 @@ describe('anki helpers', () => {
       [6, existingNote(6, 'der Baum', 'the tree')],
     ]);
     const fake = fakeAnki({ notes: notes as never });
-    const [match] = await findDuplicates(fake.anki, 'Default', 'en-de', [['der Baum', 'the tree']]);
+    const [match] = await findDuplicates(fake.anki, 'Default', [['der Baum', 'the tree']]);
     expect(match).toMatchObject({ ambiguous: true });
   });
 });

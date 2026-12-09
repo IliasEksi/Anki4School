@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ankiQuote, CardError, escapeHtml, normalize, parseTsv } from './cards';
+import { ankiQuote, CardError, cardColumns, escapeHtml, isPair, normalize, parseTsv } from './cards';
 
 describe('parseTsv', () => {
   it('requires the right language columns', () => {
@@ -20,12 +20,17 @@ describe('parseTsv', () => {
     expect(parseTsv('German\tEnglish\nder Baum\tthe tree\nDer  Baum\tThe tree\n', 'en-de')).toEqual([['der Baum', 'the tree']]);
   });
 
-  it('allows longer cells for question cards and spots a vocabulary answer', () => {
-    const long = 'a'.repeat(450);
-    expect(parseTsv(`Front\tBack\nQ?\t${long}\n`, '', 'qa')).toEqual([['Q?', long]]);
-    expect(() => parseTsv(`Front\tBack\nQ?\t${'a'.repeat(501)}\n`, '', 'qa')).toThrow(CardError);
-    expect(() => parseTsv(`German\tEnglish\nder Baum\t${long}\n`, 'en-de')).toThrow(CardError);
-    expect(() => parseTsv('German\tEnglish\nder Baum\tthe tree\n', '', 'qa')).toThrow(/textbook pages/);
+  it('uses translation then learned columns for every pair', () => {
+    expect(cardColumns('ru-en')).toEqual(['English', 'Russian']);
+    expect(cardColumns('fr-de')).toEqual(['German', 'French']);
+    expect(parseTsv('English\tRussian\nmilk\tмолоко\n', 'ru-en')).toEqual([['milk', 'молоко']]);
+    expect(() => parseTsv('German\tRussian\nMilch\tмолоко\n', 'ru-en')).toThrow(/Expected English and Russian/);
+    expect(() => parseTsv(`German\tEnglish\nder Baum\t${'a'.repeat(301)}\n`, 'en-de')).toThrow(CardError);
+  });
+
+  it('knows which pairs exist', () => {
+    expect(['en-de', 'fr-de', 'ru-de', 'fr-en', 'ru-en'].every(isPair)).toBe(true);
+    expect(['en-en', 'de-en', 'ru', 'ru-de-x', '', null].some(isPair)).toBe(false);
   });
 
   it('counts characters, not UTF-16 units', () => {
@@ -44,6 +49,13 @@ describe('helpers', () => {
     expect(normalize('&lt;i&gt;Stra&szlig;e&lt;/i&gt;')).toBe('strasse');
     expect(normalize('&#x41;&#66;c')).toBe('abc');
     expect(normalize('&unknownentity; x')).toBe('&unknownentity; x');
+  });
+
+  it('ignores Russian stress marks but keeps French accents', () => {
+    expect(normalize('молоко\u0301')).toBe(normalize('молоко'));
+    expect(normalize('Молоко́')).toBe('молоко');
+    expect(normalize('le cafe\u0301')).toBe(normalize('le café'));
+    expect(normalize('le café')).not.toBe(normalize('le cafe'));
   });
 
   it('escapes HTML like Python html.escape', () => {

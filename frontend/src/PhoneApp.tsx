@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react';
 import { BookOpen, LoaderCircle, QrCode, RefreshCw, Send } from 'lucide-react';
 import { CloudError, loadPhonePairing, savePhonePairing, sessionStatus, takePairingFromUrl, uploadScan, type PhonePairing } from './cloud';
-import { Banner, message, ModeSwitch, PhotoPicker, plural, timeAgo, useMode, usePhoto } from './ui';
+import { Banner, LanguagePicker, message, PhotoPicker, plural, timeAgo, usePhoto, useSelection } from './ui';
 
 const STATUS_POLL_MS = 10_000;
 // The PC tab refreshes its "seen" time at most every 30 s while it is open.
@@ -22,7 +22,7 @@ export default function PhoneApp() {
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const { cardType, languagePair, mode, chooseMode } = useMode();
+  const { selection, pair, cardType, choose } = useSelection();
   const photo = usePhoto(setError);
 
   function forget(reason: string) {
@@ -54,8 +54,8 @@ export default function PhoneApp() {
     if (!pairing || !photo.file || !consent) return;
     setBusy(true); setError(''); setNotice('');
     try {
-      const result = await uploadScan(pairing, photo.file, cardType, languagePair);
-      const noun = cardType === 'qa' ? 'card' : 'word';
+      const result = await uploadScan(pairing, photo.file, cardType, pair);
+      const noun = 'word';
       const pcOpen = pcSeenAt && Date.now() - Date.parse(pcSeenAt) < PC_ONLINE_MS;
       setNotice(`${plural(result.rows, noun)} sent to the PC. ${pcOpen ? 'Review and add them there.' : 'They wait there until you open Wortkarten on the PC (up to a day).'}`);
       await photo.choose();
@@ -87,8 +87,8 @@ export default function PhoneApp() {
           </section>
         : <section className="scan">
             {pcSeenAt !== null && !pcOnline && <div className="alert alert-warning" role="status"><span>Wortkarten isn't open on the PC{pcSeenAt ? ` (last seen ${timeAgo(pcSeenAt)})` : ''}. You can keep scanning: pages wait for the PC for up to a day.</span></div>}
+            <LanguagePicker selection={selection} onChange={choose} disabled={busy}/>
             <PhotoPicker photo={photo} busy={busy} onPhone/>
-            <div className="settings-grid"><ModeSwitch mode={mode} onChange={chooseMode} disabled={busy}/></div>
             {photo.file && <label className="check-row">
               <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
               <span><b>Send this photo to {window.location.host}</b><small>Used once to read the page, then discarded. Only the cards are kept until the PC collects them.</small></span>

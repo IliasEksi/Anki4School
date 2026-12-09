@@ -57,18 +57,31 @@ EXTRACT_PATHS = {"/", "/extract"}
 SCAN_UPLOAD_PATH = re.compile(r"/api/sessions/([^/]+)/scans")
 UNAUTHENTICATED = "unauthenticated"
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
-LANGUAGE_COLUMNS = {"en-de": "English", "fr-de": "French"}
-# vocabulary: German <-> English/French word pairs from a vocabulary list.
-# qa: question -> answer study cards from an ordinary textbook page.
-CARD_TYPES = ("vocabulary", "qa")
-MAX_CELL_CHARS = {"vocabulary": 300, "qa": 500}
+# Language pairs are "<learned>-<translation>": the language on the page the
+# user learns, and the language its words are translated into.
+LANGUAGE_NAMES = {"de": "German", "en": "English", "fr": "French", "ru": "Russian"}
+LEARNED_LANGUAGES = ("en", "fr", "ru")
+TRANSLATION_LANGUAGES = ("de", "en")
+LANGUAGE_PAIRS = tuple(f"{learned}-{translation}" for learned in LEARNED_LANGUAGES for translation in TRANSLATION_LANGUAGES if learned != translation)
+# vocabulary: word pairs copied from a vocabulary list.
+# textbook: the vocabulary a page of a language textbook teaches.
+# Both become the same word cards.
+CARD_TYPES = ("vocabulary", "textbook")
+MAX_CELL_CHARS = 300
+
+
+def pair_names(language_pair: str) -> tuple[str, str]:
+    """(learned, translation) language names of a pair; 422 for an unknown pair."""
+    if language_pair not in LANGUAGE_PAIRS:
+        raise HTTPException(status_code=422, detail=f"language_pair must be one of {', '.join(LANGUAGE_PAIRS)}.")
+    learned, translation = language_pair.split("-")
+    return LANGUAGE_NAMES[learned], LANGUAGE_NAMES[translation]
 
 
 def card_columns(card_type: str, language_pair: str) -> tuple[str, str]:
-    """The TSV header for a request; language_pair matters only for vocabulary."""
-    if card_type == "qa":
-        return ("Front", "Back")
-    return ("German", LANGUAGE_COLUMNS[language_pair])
+    """The TSV header: the translation column, then the learned language's."""
+    learned, translation = pair_names(language_pair)
+    return (translation, learned)
 
 app = FastAPI(title="Wortkarten extraction service", version="0.1.0")
 
@@ -234,9 +247,8 @@ def whoami(request: Request) -> dict:
 def card_keys(card_type: str, language_pair: str) -> tuple[str, str]:
     """The JSON keys the model fills for each card. Named keys (instead of a
     positional front/back) keep the model from swapping the two sides."""
-    if card_type == "qa":
-        return ("question", "answer")
-    return ("german", LANGUAGE_COLUMNS[language_pair].lower())
+    first, second = card_columns(card_type, language_pair)
+    return (first.lower(), second.lower())
 
 
 def card_schema(card_type: str, language_pair: str) -> dict:
@@ -257,51 +269,79 @@ def card_schema(card_type: str, language_pair: str) -> dict:
     }
 
 
+# Extra rules for each learned language; a new language adds one entry.
+LANGUAGE_RULES = {
+    "en": [
+        'Keep the "to" of verbs and irregular verb forms (go, went, gone); keep abbreviations such as sb./sth.',
+    ],
+    "fr": [
+        "Keep the article or gender marker of nouns (le chien, la maison, m./f.) and the feminine form of "
+        "adjectives when the page gives it (grand, -e).",
+    ],
+    "ru": [
+        "Keep stress marks exactly as printed (молоко\u0301 style accents); never add ones the page does not show.",
+        "Give verbs in the infinitive, as an aspect pair (делать / сделать) when the page shows both; nouns in "
+        "the nominative singular; adjectives in the masculine form.",
+    ],
+}
+
+
 def build_prompt(card_type: str, language_pair: str) -> str:
+    learned_name, translation_name = pair_names(language_pair)
+    learned = language_pair.split("-")[0]
     first, second = card_keys(card_type, language_pair)
     output = (
         "Respond with ONLY a JSON object, no prose and no markdown fences, of the form\n"
         f'{{"cards": [{{"{first}": "...", "{second}": "..."}}, ...]}}\n'
+        f'"{second}" always holds the {learned_name} side and "{first}" the {translation_name} side, whatever '
+        "order the page prints them in.\n"
         "List the cards in the reading order of the page. Every value must be non-empty, "
-        f"on one line, and at most {MAX_CELL_CHARS[card_type]} characters. "
+        f"on one line, and at most {MAX_CELL_CHARS} characters. "
         'If the page has nothing to extract, return {"cards": []}.\n'
     )
-    if card_type == "qa":
+    language_rules = "".join(f"- {rule}\n" for rule in LANGUAGE_RULES.get(learned, []))
+    if card_type == "textbook":
         return (
-            "You are creating study flashcards from a photographed textbook page.\n"
+            f"You are making vocabulary flashcards from a photographed page of a textbook for learning {learned_name}. "
+            "The page can be any page of the book: a reading text, a dialogue, exercises, a grammar box or a word list.\n"
             + output
             + "Rules:\n"
-            "- Make one card for each important fact, definition, concept, date, name, or cause and effect "
-            "that the page actually states. Cover the whole page, including text in boxes, tables and "
-            "diagrams; on a dense page that means many cards.\n"
-            "- Ask a clear, specific question that can be understood without seeing the page, and give a "
-            "concise answer (a few words or one short sentence).\n"
-            "- Do not make two cards that ask for the same fact.\n"
-            "- Use only information from the page, never outside knowledge.\n"
-            "- Write the cards in the same language as the page.\n"
-            "- Skip page headers, page numbers, captions without content, and exercise instructions."
-        )
-    language = LANGUAGE_COLUMNS[language_pair]
+            "- First work out what vocabulary this page teaches and practises: words in new-word or vocabulary "
+            "boxes, words printed in bold, colour or with a gloss, the words and short expressions the exercises "
+            "drill, and the key content words of a dialogue or reading text that a learner at this book's level "
+            "is meant to learn. Make one card for each of them.\n"
+            "- Skip very basic words a learner at this level already knows, names of people and places, numbers, "
+            "and the book's instructions and headings.\n"
+            f"- Write the {learned_name} side in its dictionary form, the stem a learner memorizes, not the "
+            "inflected form used in the text, with what belongs to it (article or gender, irregular forms). Keep a "
+            "fixed expression or collocation (for example a greeting or a verb with its preposition) as one card.\n"
+            f"- For the {translation_name} side, use the page's own translation or gloss when it prints one; "
+            f"otherwise give the {translation_name} meaning the word has on this page, short like in a dictionary. "
+            "Several meanings go in one card separated by \"; \".\n"
+            "- Make each word only once, and spell it exactly as the page does (accents and special letters).\n"
+            "- Ignore anything handwritten (notes or answers a student added), and skip words cut off at the "
+            "edge of the photo or unreadable rather than guess.\n"
+            + language_rules
+        ).rstrip()
     return (
-        "You are extracting vocabulary from a photographed page of a German school's vocabulary list "
-        f"or workbook for learning {language}.\n"
+        f"You are extracting vocabulary from a photographed page of a vocabulary list or workbook for learning {learned_name}.\n"
         + output
         + "Rules:\n"
-        f'- "{first}" always holds the German side and "{second}" the {language} side, whatever order '
-        f"the page prints them in. Many books print the {language} word first and German second.\n"
-        "- Copy each word exactly as printed: spelling, accents, umlauts, ß, and capitalization. Do not "
-        "translate, correct, or complete anything yourself. If one side of an entry is missing on the "
-        "page, skip the entry.\n"
-        "- Keep what belongs to the word: German articles and plural endings (der Hund, -e), the English "
-        '"to" of verbs, irregular verb forms (go, went, gone), gender markers (m./f.), and abbreviations '
-        "such as sb./sth. or jdn./etw.\n"
+        f"- Many books print the {learned_name} word first and its translation second.\n"
+        "- Copy each word exactly as printed: spelling, accents, special letters and capitalization. Do not "
+        "correct or complete anything yourself. If an entry has no translation on the page, skip it.\n"
+        f"- If the page prints the translations in another language than {translation_name}, translate the "
+        f"word into {translation_name} yourself, short like in a dictionary.\n"
+        "- Keep what belongs to the word: articles and plural endings (der Hund, -e), gender markers (m./f.), "
+        "and abbreviations such as jdn./etw.\n"
         "- If one word has several translations, keep them in one card separated by \"; \".\n"
         "- An entry that wraps onto a second line is one card. If the page has several columns or blocks "
         "of entries, or the photo shows two pages, read every one of them completely.\n"
         "- Leave out phonetic transcriptions, headings, unit and page numbers, example sentences, exercise "
         "instructions, and anything handwritten (notes or answers a student added).\n"
-        "- If a word is cut off at the edge of the photo or unreadable, skip it rather than guess."
-    )
+        "- If a word is cut off at the edge of the photo or unreadable, skip it rather than guess.\n"
+        + language_rules
+    ).rstrip()
 
 
 def resolve_provider() -> str:
@@ -484,7 +524,7 @@ def parse_json_cards(text: str, keys: tuple[str, str]) -> list[dict] | None:
 def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[str, int]:
     """Turns the model's JSON cards (or a TSV answer) into the contract's TSV."""
     columns = card_columns(card_type, language_pair)
-    max_cell = MAX_CELL_CHARS[card_type]
+    max_cell = MAX_CELL_CHARS
     cards = parse_json_cards(text, card_keys(card_type, language_pair))
     if cards is None:
         return sanitize_tsv(text, columns, max_cell)
@@ -503,11 +543,11 @@ def run_extraction(image: UploadFile, card_type: str, language_pair: str, instal
     """Validates one page photo, has the model read it and returns (tsv, rows_dropped).
     Blocking: call it from a plain def endpoint so it runs in the thread pool."""
     if card_type not in CARD_TYPES:
-        raise HTTPException(status_code=422, detail="card_type must be 'vocabulary' or 'qa'.")
-    if card_type == "vocabulary" and language_pair not in LANGUAGE_COLUMNS:
-        raise HTTPException(status_code=422, detail="language_pair must be 'en-de' or 'fr-de'.")
-    if card_type == "qa":
-        language_pair = ""
+        raise HTTPException(
+            status_code=422,
+            detail="card_type must be 'vocabulary' or 'textbook'. If this page is older, reload it.",
+        )
+    pair_names(language_pair)
     if image.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=415, detail="image must be image/jpeg, image/png, or image/webp.")
     image_bytes = image.file.read(MAX_IMAGE_BYTES + 1)
@@ -525,7 +565,7 @@ def run_extraction(image: UploadFile, card_type: str, language_pair: str, instal
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
     logger.info(
         "extract ok install=%s card_type=%s language_pair=%s image_bytes=%d rows=%d dropped=%d seconds=%.1f",
-        install, card_type, language_pair or "-", len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
+        install, card_type, language_pair, len(image_bytes), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
     )
     return tsv, dropped
 
@@ -569,7 +609,7 @@ def upload_scan(
     store = relay.get_store()
     relay.touch(store, session_id, request.state.session, "phone")
     tsv, dropped = run_extraction(image, card_type, language_pair, request.state.install)
-    scan_id = relay.add_scan(store, session_id, tsv, dropped, card_type, language_pair if card_type == "vocabulary" else "")
+    scan_id = relay.add_scan(store, session_id, tsv, dropped, card_type, language_pair)
     # Image bytes become unreachable after return; only the TSV is kept.
     return {"scan_id": scan_id, "rows": tsv.count("\n") - 1, "rows_dropped": dropped}
 

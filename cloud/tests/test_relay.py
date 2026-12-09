@@ -84,12 +84,13 @@ def test_phone_scan_reaches_the_pc_inbox_until_acknowledged(client):
     assert inbox(client, session).json()["scans"] == []
 
 
-def test_qa_scan_drops_the_language_pair(client, monkeypatch):
-    monkeypatch.setattr(service, "call_provider", lambda *args: '{"cards": [{"question": "Was?", "answer": "Das."}]}')
+def test_textbook_scan_keeps_its_language_pair(client, monkeypatch):
+    monkeypatch.setattr(service, "call_provider", lambda *args: '{"cards": [{"german": "Milch", "russian": "молоко"}]}')
     session = pair(client)
-    assert upload(client, session, data={"card_type": "qa", "language_pair": "en-de"}).status_code == 200
+    assert upload(client, session, data={"card_type": "textbook", "language_pair": "ru-de"}).status_code == 200
     scan = inbox(client, session).json()["scans"][0]
-    assert scan["card_type"] == "qa" and scan["language_pair"] == "" and scan["tsv"] == "Front\tBack\nWas?\tDas.\n"
+    assert scan["card_type"] == "textbook" and scan["language_pair"] == "ru-de" and scan["tsv"] == "German\tRussian\nMilch\tмолоко\n"
+    assert upload(client, session, data={"card_type": "qa", "language_pair": "en-de"}).status_code == 422
 
 
 def test_secrets_are_not_interchangeable(client):

@@ -1,7 +1,7 @@
 // AnkiConnect, reached directly from the PC's browser tab. Browsers treat
 // http://127.0.0.1 as a secure origin, so the HTTPS page may call it; AnkiConnect
 // itself only answers origins the user allowed through requestPermission.
-import { ankiQuote, cardColumns, NOTE_MODELS, normalize, type CardType, type Pair } from './cards';
+import { ankiQuote, NOTE_MODEL, normalize } from './cards';
 
 export const ANKI_URL = 'http://127.0.0.1:8765';
 const API_KEY_STORAGE = 'wortkarten-anki-key';
@@ -77,8 +77,8 @@ export async function createDeck(anki: Anki, name: string): Promise<Deck> {
   return { id, name: existing?.name ?? clean };
 }
 
-export async function ensureNoteModel(anki: Anki, cardType: CardType): Promise<void> {
-  const spec = NOTE_MODELS[cardType];
+export async function ensureNoteModel(anki: Anki): Promise<void> {
+  const spec = NOTE_MODEL;
   const models = await anki('modelNames');
   if (!Array.isArray(models)) throw new AnkiError('AnkiConnect returned an invalid note-model list.');
   if (models.includes(spec.modelName)) {
@@ -110,20 +110,22 @@ async function notesInfo(anki: Anki, query: string): Promise<NoteInfo[]> {
   return infos as NoteInfo[];
 }
 
-/** For each pair, the existing note in the deck holding exactly that pair.
- *  Anki's own duplicate check compares only the first field, which would flag
- *  homonyms and the same German word in en-de and fr-de. */
-export async function findDuplicates(anki: Anki, deckName: string, pair: Pair | '', pairs: [string, string][], cardType: CardType = 'vocabulary'): Promise<Duplicate[]> {
+/** For each [translation, word] pair, the existing note in the deck holding
+ *  exactly that pair. Anki's own duplicate check compares only the first field,
+ *  which would flag homonyms and the same word learned from two languages.
+ *  Notes of other types (such as the older Wortkarten Vocabulary with its
+ *  German/English/French fields) match when both strings are in any field. */
+export async function findDuplicates(anki: Anki, deckName: string, pairs: [string, string][]): Promise<Duplicate[]> {
   const infos = await notesInfo(anki, `deck:"${ankiQuote(deckName)}"`);
   if (!infos.length) return pairs.map(() => null);
-  const [firstField, otherField] = cardColumns(cardType, pair).map((column) => column.toLowerCase());
+  const [firstField, otherField] = ['translation', 'word'];
   const notes = infos.map((note) => {
     const values = fieldValues(note);
     return { note, values, first: normalize(values[firstField] ?? ''), other: normalize(values[otherField] ?? ''), all: new Set(Object.values(values).filter(Boolean).map(normalize)) };
   });
-  return pairs.map(([german, other]) => {
-    const wantFirst = normalize(german);
-    const wantOther = normalize(other);
+  return pairs.map(([translation, word]) => {
+    const wantFirst = normalize(translation);
+    const wantOther = normalize(word);
     const matches: DuplicateMatch[] = [];
     for (const { note, values, first, other: second, all } of notes) {
       // For foreign note types, compare the exact pair in any fields, but only

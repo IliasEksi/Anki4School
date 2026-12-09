@@ -5,10 +5,12 @@ Wortkarten turns photos of school pages into Anki cards. It's a website, and the
 - **On the PC**, open the Wortkarten website in Chrome, Edge or Firefox. That tab is the link to Anki: it talks to AnkiConnect on the same PC, shows the cards for review, flags likely duplicates in the chosen deck, and adds only the cards you confirm. Existing notes are never modified or deleted.
 - **On the phone**, open the pairing link shown on the PC (a QR code) once. After that the phone photographs pages and sends them to the cloud service, which reads them with a multimodal model. The cards then appear in the PC tab. The phone and the PC never connect to each other directly, so it works on any network, mobile data included.
 
-Two kinds of page work:
+First choose the language you learn (English, French or Russian) and the language its words are translated into (German or English). Then choose what's on the page:
 
-- **Vocabulary list**: German↔English or German↔French word pairs. Each note (type `Wortkarten Vocabulary`) creates cards in both directions.
-- **Textbook page** (any subject): question → answer cards about the page's key facts, written in the page's own language. Each note (type `Wortkarten Q&A`, fields `Front`/`Back`) creates one card.
+- **Vocab sheet**: a vocabulary list. The word pairs are copied as printed (and translated when the list uses another language than the one you chose).
+- **Textbook page**: any page of a textbook for that language, such as a reading text, a dialogue or exercises. The model works out which words and expressions the page teaches and makes a card for each, in dictionary form, with the page's own translation or one it writes.
+
+Each note (type `Wortkarten Language`, fields `Word`, `Translation`, `Language`, `TranslationLanguage`) creates cards in both directions. Notes added by earlier versions (types `Wortkarten Vocabulary` and `Wortkarten Q&A`) stay as they are and still count when duplicates are checked.
 
 ## First run
 

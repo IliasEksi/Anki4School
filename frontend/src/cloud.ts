@@ -98,7 +98,7 @@ function scanForm(file: File, cardType: CardType, pair: Pair) {
   const form = new FormData();
   form.append('image', file);
   form.append('card_type', cardType);
-  if (cardType === 'vocabulary') form.append('language_pair', pair);
+  form.append('language_pair', pair);
   return form;
 }
 
@@ -111,7 +111,7 @@ export async function extractOnPc(token: string, file: File, cardType: CardType,
   form.append('format', 'tsv');
   const answer = await (await call('/extract', { method: 'POST', body: form }, token, EXTRACT_TIMEOUT_MS)).json();
   if (typeof answer.tsv !== 'string') throw new CloudError('The extraction service returned an invalid response.');
-  return { id: crypto.randomUUID().replace(/-/g, ''), tsv: answer.tsv, card_type: cardType, language_pair: cardType === 'qa' ? '' : pair, rows_dropped: answer.rows_dropped ?? 0, created_at: new Date().toISOString() };
+  return { id: crypto.randomUUID().replace(/-/g, ''), tsv: answer.tsv, card_type: cardType, language_pair: pair, rows_dropped: answer.rows_dropped ?? 0, created_at: new Date().toISOString() };
 }
 
 export async function uploadScan(pairing: PhonePairing, file: File, cardType: CardType, pair: Pair): Promise<{ scan_id: string; rows: number }> {
