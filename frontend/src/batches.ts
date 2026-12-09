@@ -5,13 +5,14 @@
 // WortkartenID field, and before adding, notes with those ids are looked up in
 // Anki, so a lost addNotes answer never creates a note twice.
 import { AnkiError, deckExists, ensureNoteModel, findDuplicates, findManagedNotes, syncToAnkiWeb, type Anki, type Duplicate } from './anki';
-import { charCount, escapeHtml, LANGUAGE_COLUMNS, MAX_CELL_CHARS, NOTE_MODELS, parseTsv, type CardType, type Pair } from './cards';
+import { CardError, charCount, escapeHtml, isCardType, isPair, MAX_CELL_CHARS, NOTE_MODEL, pairNames, parseTsv, type CardType, type Pair } from './cards';
 
 export type EntryState = 'pending' | 'adding' | 'added' | 'failed';
 export type Entry = {
   id: string;
-  german: string;
-  other: string;
+  // The translation (German or English) and the word in the learned language.
+  translation: string;
+  word: string;
   duplicate: boolean;
   duplicate_note_id: number | null;
   duplicate_note_fields: Record<string, unknown>;
@@ -22,7 +23,7 @@ export type Batch = {
   id: string;
   deck_name: string;
   card_type: CardType;
-  language_pair: Pair | '';
+  language_pair: Pair;
   // preview → adding → completed; uncertain when an addNotes answer was lost.
   status: 'preview' | 'adding' | 'uncertain' | 'completed';
   source: 'phone' | 'pc';
@@ -35,7 +36,9 @@ export type Batch = {
   entries: Entry[];
 };
 export type ConfirmResult = { id: string; status: 'added' | 'duplicate' | 'duplicate_or_failed'; note_id: number | null };
-export type Scan = { id: string; tsv: string; card_type: CardType; language_pair: Pair | ''; rows_dropped?: number; pages?: number; created_at?: string | null };
+// card_type and language_pair are checked in createBatch: the relay may still
+// hold scans of older card types.
+export type Scan = { id: string; tsv: string; card_type: CardType | string; language_pair: Pair | string; rows_dropped?: number; pages?: number; created_at?: string | null };
 
 export interface BatchStore {
   get(id: string): Promise<Batch | undefined>;
@@ -48,11 +51,26 @@ export const HISTORY_DAYS = 30;
 
 export class BatchError extends Error {}
 
+type LegacyEntry = Partial<Entry> & { german?: string; other?: string };
+type StoredBatch = Omit<Batch, 'card_type' | 'language_pair' | 'entries'> & { card_type: string; language_pair: string; entries: LegacyEntry[] };
+
+/** Brings a batch stored by an older version up to date: entries had german/other
+ *  fields, and Q&A pages (a card type that no longer exists) are closed. */
+export function upgradeBatch(stored: StoredBatch): Batch {
+  const batch = stored as unknown as Batch;
+  for (const entry of stored.entries) {
+    if (entry.translation === undefined && entry.german !== undefined) { entry.translation = entry.german; delete entry.german; }
+    if (entry.word === undefined && entry.other !== undefined) { entry.word = entry.other; delete entry.other; }
+  }
+  if (!isCardType(stored.card_type) || !isPair(stored.language_pair)) batch.closed = true;
+  return batch;
+}
+
 export class MemoryBatchStore implements BatchStore {
   private batches = new Map<string, Batch>();
-  async get(id: string) { const batch = this.batches.get(id); return batch && structuredClone(batch); }
+  async get(id: string) { const batch = this.batches.get(id); return batch && upgradeBatch(structuredClone(batch)); }
   async put(batch: Batch) { this.batches.set(batch.id, structuredClone(batch)); }
-  async list() { return [...this.batches.values()].map((batch) => structuredClone(batch)); }
+  async list() { return [...this.batches.values()].map((batch) => upgradeBatch(structuredClone(batch))); }
   async delete(id: string) { this.batches.delete(id); }
 }
 
@@ -79,9 +97,9 @@ export class IndexedDbBatchStore implements BatchStore {
     });
   }
 
-  get(id: string) { return this.run<Batch | undefined>('readonly', (store) => store.get(id)); }
+  async get(id: string) { const batch = await this.run<StoredBatch | undefined>('readonly', (store) => store.get(id)); return batch && upgradeBatch(batch); }
   async put(batch: Batch) { await this.run('readwrite', (store) => store.put(batch)); }
-  list() { return this.run<Batch[]>('readonly', (store) => store.getAll()); }
+  async list() { return (await this.run<StoredBatch[]>('readonly', (store) => store.getAll())).map(upgradeBatch); }
   async delete(id: string) { await this.run('readwrite', (store) => store.delete(id)); }
 }
 
@@ -114,19 +132,22 @@ export async function createBatch(store: BatchStore, scan: Scan, deckName: strin
   return withLock(async () => {
     const existing = await store.get(scan.id);
     if (existing) return existing;
-    const pairs = parseTsv(scan.tsv, scan.language_pair, scan.card_type);
+    const cardType = scan.card_type, pair = scan.language_pair;
+    if (!isCardType(cardType)) throw new CardError('This page was scanned as a question/answer page, which is no longer supported. Please scan it again.');
+    if (!isPair(pair)) throw new CardError(`Unknown language pair '${pair}'. Please reload the page and scan again.`);
+    const pairs = parseTsv(scan.tsv, pair);
     const batch: Batch = {
       id: scan.id,
       deck_name: deckName,
-      card_type: scan.card_type,
-      language_pair: scan.card_type === 'qa' ? '' : scan.language_pair,
+      card_type: cardType,
+      language_pair: pair,
       status: 'preview',
       source,
       rows_dropped: scan.rows_dropped ?? 0,
       pages: scan.pages ?? 1,
       created_at: scan.created_at || new Date().toISOString(),
       closed: false,
-      entries: pairs.map(([german, other]) => ({ id: newId(), german, other, ...duplicateColumns(null), state: 'pending', anki_note_id: null })),
+      entries: pairs.map(([translation, word]) => ({ id: newId(), translation, word, ...duplicateColumns(null), state: 'pending', anki_note_id: null })),
     };
     await store.put(batch);
     return batch;
@@ -143,7 +164,7 @@ export async function recheckBatch(store: BatchStore, anki: Anki, batchId: strin
     const deckAvailable = await deckExists(anki, batch.deck_name);
     const pending = batch.entries.filter((entry) => entry.state === 'pending');
     if (deckAvailable && pending.length) {
-      const duplicates = await findDuplicates(anki, batch.deck_name, batch.language_pair, pending.map((entry) => [entry.german, entry.other]), batch.card_type);
+      const duplicates = await findDuplicates(anki, batch.deck_name, pending.map((entry) => [entry.translation, entry.word]));
       pending.forEach((entry, index) => Object.assign(entry, duplicateColumns(duplicates[index])));
       await store.put(batch);
     }
@@ -170,21 +191,20 @@ export async function closeBatch(store: BatchStore, batchId: string): Promise<vo
   });
 }
 
-export async function editEntry(store: BatchStore, anki: Anki, batchId: string, entryId: string, german: string, other: string): Promise<Entry> {
-  german = german.trim();
-  other = other.trim();
-  if (!german || !other) throw new BatchError('Both sides of the card are required.');
+export async function editEntry(store: BatchStore, anki: Anki, batchId: string, entryId: string, translation: string, word: string): Promise<Entry> {
+  translation = translation.trim();
+  word = word.trim();
+  if (!translation || !word) throw new BatchError('Both sides of the card are required.');
   return withLock(async () => {
     const batch = await load(store, batchId);
     const entry = batch.entries.find((row) => row.id === entryId && row.state === 'pending');
     if (!entry) throw new BatchError('Editable preview card not found.');
-    const maxCell = MAX_CELL_CHARS[batch.card_type];
-    if (charCount(german) > maxCell || charCount(other) > maxCell) throw new BatchError(`Each side of the card can be at most ${maxCell} characters.`);
-    entry.german = german;
-    entry.other = other;
+    if (charCount(translation) > MAX_CELL_CHARS || charCount(word) > MAX_CELL_CHARS) throw new BatchError(`Each side of the card can be at most ${MAX_CELL_CHARS} characters.`);
+    entry.translation = translation;
+    entry.word = word;
     if (batch.deck_name) {
       try {
-        Object.assign(entry, duplicateColumns((await findDuplicates(anki, batch.deck_name, batch.language_pair, [[german, other]], batch.card_type))[0]));
+        Object.assign(entry, duplicateColumns((await findDuplicates(anki, batch.deck_name, [[translation, word]]))[0]));
       } catch { /* Anki unreachable: keep the old flag. Confirm re-checks duplicates anyway. */ }
     }
     await store.put(batch);
@@ -193,23 +213,20 @@ export async function editEntry(store: BatchStore, anki: Anki, batchId: string, 
 }
 
 function noteFor(batch: Batch, entry: Entry) {
-  const tags = batch.card_type === 'qa' ? ['wortkarten', 'qa'] : ['wortkarten', batch.language_pair];
-  let fields: Record<string, string>;
-  if (batch.card_type === 'qa') {
-    fields = { Front: escapeHtml(entry.german), Back: escapeHtml(entry.other), WortkartenID: entry.id };
-  } else {
-    const otherField = LANGUAGE_COLUMNS[batch.language_pair as Pair];
-    fields = { German: escapeHtml(entry.german), English: '', French: '', LanguagePair: otherField, WortkartenID: entry.id };
-    fields[otherField] = escapeHtml(entry.other);
-  }
+  const names = pairNames(batch.language_pair);
   return {
     deckName: batch.deck_name,
-    modelName: NOTE_MODELS[batch.card_type].modelName,
-    fields,
-    tags,
-    // Anki's own check compares only the first field (German), which would
-    // block homonyms and the same word in en-de and fr-de. The pair-level
-    // check above is the duplicate guard.
+    modelName: NOTE_MODEL.modelName,
+    fields: {
+      Word: escapeHtml(entry.word),
+      Translation: escapeHtml(entry.translation),
+      Language: names.learned,
+      TranslationLanguage: names.translation,
+      WortkartenID: entry.id,
+    },
+    tags: ['wortkarten', batch.language_pair],
+    // Anki's own check compares only the first field, which would block
+    // homonyms. The pair-level check above is the duplicate guard.
     options: { allowDuplicate: true },
   };
 }
@@ -231,7 +248,7 @@ async function addSelected(store: BatchStore, anki: Anki, batchId: string, entry
   if (selected.length !== selectedIds.length) throw new BatchError('One or more selected cards do not belong to this page.');
   if (!batch.deck_name) throw new BatchError('Choose a deck for this page first.');
   if (!(await deckExists(anki, batch.deck_name))) throw new BatchError('The selected deck is no longer available in Anki.');
-  await ensureNoteModel(anki, batch.card_type);
+  await ensureNoteModel(anki);
 
   const results = new Map<string, ConfirmResult>();
   const markAdded = (entry: Entry, noteId: number) => {
@@ -252,7 +269,7 @@ async function addSelected(store: BatchStore, anki: Anki, batchId: string, entry
   // Close the preview/confirm race: pairs that appeared in Anki since the
   // preview are flagged and skipped one by one; the rest are still added.
   if (toAdd.length) {
-    const duplicates = await findDuplicates(anki, batch.deck_name, batch.language_pair, toAdd.map((entry) => [entry.german, entry.other]), batch.card_type);
+    const duplicates = await findDuplicates(anki, batch.deck_name, toAdd.map((entry) => [entry.translation, entry.word]));
     toAdd = toAdd.filter((entry, index) => {
       if (!duplicates[index]) return true;
       Object.assign(entry, duplicateColumns(duplicates[index]));

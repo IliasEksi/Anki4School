@@ -3,7 +3,7 @@
 The whole hosted side of Wortkarten, designed to run on **Google Cloud Run**. The HTTP contract is in [../.github/extraction-service-contract.md](../.github/extraction-service-contract.md). One service serves:
 
 - **The website** (`frontend/`, built into the image as `static/`): `/` is the PC tab, which talks to AnkiConnect on the user's PC; `/phone` is the phone's camera page.
-- **Extraction**: `POST /` (or `/extract`) with multipart fields `image`, `card_type` (`vocabulary`, the default, or `qa` for question/answer cards from a textbook page), `language_pair` (vocabulary only), `format=tsv`, header `Authorization: Bearer <install token>`, returns `{"tsv": "..."}`. `GET /whoami` with the same header returns `{"install": "<install-name>"}`; the PC's setup uses it to check an access code.
+- **Extraction**: `POST /` (or `/extract`) with multipart fields `image`, `card_type` (`vocabulary`, the default, for a vocabulary list, or `textbook` for any page of a language textbook), `language_pair` (`<learned>-<translation>`: `en-de`, `fr-de`, `ru-de`, `fr-en`, `ru-en`), `format=tsv`, header `Authorization: Bearer <install token>`, returns `{"tsv": "..."}`. `GET /whoami` with the same header returns `{"install": "<install-name>"}`; the PC's setup uses it to check an access code.
 - **The relay** (`relay.py`) between the phone and the PC tab: the PC creates a pairing session with the install token, the phone uploads photos with the session's phone secret, and the PC collects the extracted cards with its own secret. Only the TSV is stored (Firestore, `RELAY_STORE=firestore`), until the PC acknowledges it or for 24 hours; sessions expire after 30 days without use.
 - Model provider: Vertex AI (Gemini) via the Cloud Run service account when `GOOGLE_CLOUD_PROJECT` is set, otherwise the Gemini API via `GEMINI_API_KEY`. Provider credentials never leave the cloud side.
 - Images stay in memory only. Logs hold metadata (sizes, row count, latency), never image bytes or card text.
@@ -69,7 +69,7 @@ the HTTP contract above):
 
 ```bash
 ./smoke.sh "https://<cloud-run-service-url>" "<an install token>" page.jpg        # vocabulary, en-de
-./smoke.sh "https://<cloud-run-service-url>" "<an install token>" textbook.jpg qa # question/answer cards
+./smoke.sh "https://<cloud-run-service-url>" "<an install token>" textbook.jpg ru-de textbook  # a Russian textbook page
 ```
 
 It checks `/health`, then an authenticated `POST /extract`, and fails unless

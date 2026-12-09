@@ -17,8 +17,8 @@ An access code is `wk1-` followed by base64url (no padding) of `<BASE> <token>`,
 - Header: `Authorization: Bearer <token>`, the install's token. Requests without a valid token get `401`.
 - Fields:
   - `image` (file, required, repeatable): the page photo. Send the field 1 to 6 times for consecutive pages, in reading order: the service reads them together as one document (an entry that continues across a page break becomes one card, no card is repeated) and answers with one TSV. Content type `image/jpeg`, `image/png`, or `image/webp`; each at most 12 MiB. `422` for more than 6 images.
-  - `card_type` (string, optional): `vocabulary` (the default when the field is absent) for a vocabulary list, or `qa` for an ordinary textbook page turned into question → answer cards.
-  - `language_pair` (string): `en-de` or `fr-de`. Required when `card_type` is `vocabulary`; ignored for `qa`.
+  - `card_type` (string, optional): what is on the page. `vocabulary` (the default when the field is absent): a vocabulary list, copied as printed. `textbook`: any page of a textbook for the learned language; the service picks the vocabulary the page teaches, in dictionary form, and translates it where the page doesn't. Both produce the same word cards. Any other value (including the removed `qa`) is `422`.
+  - `language_pair` (string, required): `<learned>-<translation>`, the language on the page and the language its words are translated into. One of `en-de`, `fr-de`, `ru-de`, `fr-en`, `ru-en`; anything else is `422`.
   - `format` (string, required): must be `tsv`.
 - Transport: HTTPS, except for a service on `localhost`, `127.0.0.1` or `::1` (development). Clients wait up to 200 seconds; the reference service gives the model provider 90 seconds plus 15 seconds per extra page, at most 180 seconds.
 - The body size (declared `Content-Length` at most 30 MiB for all pages together), the token and the per-install rate limit (`429`) are checked before the upload is read. Every page counts as one request against the rate limit; the extra pages are counted once the upload is read.
@@ -28,8 +28,7 @@ An access code is `wk1-` followed by base64url (no padding) of `<BASE> <token>`,
 - HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>", "rows_dropped": <int>, "pages": <int>}`. `pages` (sent when more than one page was read) and `rows_dropped` are optional: consumers must ignore unknown fields, and implementations may omit it.
 - `tsv` is at most 1 MiB.
 - The first row is a header. Header casing is ignored and a leading BOM is tolerated.
-  - `vocabulary`: `German<TAB>English` for `en-de`, `German<TAB>French` for `fr-de`. A header naming the other language pair is rejected by the PC tab. Each following row is `German<TAB><other language>`; cells at most 300 characters.
-  - `qa`: `Front<TAB>Back`. Each following row is `<question><TAB><answer>`, written in the language of the page; cells at most 500 characters.
+  - `<Translation><TAB><Learned>` with the languages' English names (`German`, `English`, `French`, `Russian`): `German<TAB>English` for `en-de`, `English<TAB>Russian` for `ru-en`. A header naming other languages is rejected by the PC tab. Each following row is `<translation><TAB><word in the learned language>`; cells at most 300 characters.
 - Every row is exactly two tab-separated, non-empty cells; rows with any other cell count are rejected.
 - The PC tab de-duplicates exact (normalized) pairs within the response before showing the review.
 
@@ -53,7 +52,7 @@ The phone cannot reach the PC, so pages travel through the service. All relay en
 
 ## Compatibility
 
-A request without `card_type` is a vocabulary request. A service that predates `card_type` ignores the field and rejects `qa` requests (no `language_pair`, `422`).
+A request without `card_type` is a vocabulary request. `en-de` and `fr-de` mean what they meant before Russian and English translations were added. Scans stored with the removed `qa` card type are refused by the PC tab (`card_type` other than `vocabulary`/`textbook`) and acknowledged so they leave the relay.
 
 ## Errors
 

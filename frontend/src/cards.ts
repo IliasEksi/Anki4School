@@ -1,44 +1,62 @@
 // Card types, the TSV the cloud service returns, and the Anki note types the
 // cards become. Pure functions only: no Anki, network or storage access.
 
-export type Pair = 'en-de' | 'fr-de';
-// vocabulary: word pairs from a vocabulary list. qa: question/answer cards from
-// a textbook page; for those, an entry's german/other are the question/answer.
-export type CardType = 'vocabulary' | 'qa';
+// A language pair is "<learned>-<translation>": the language the user learns
+// (on the page) and the language its words are translated into.
+export type Learned = 'en' | 'fr' | 'ru';
+export type Translation = 'de' | 'en';
+export type Pair = `${Learned}-${Translation}`;
+// What is on the page. Both make the same word cards:
+// vocabulary: a vocabulary list or sheet, copied as printed.
+// textbook: any page of a language textbook; the model picks the words it teaches.
+export type CardType = 'vocabulary' | 'textbook';
 
-export const LANGUAGE_COLUMNS: Record<Pair, string> = { 'en-de': 'English', 'fr-de': 'French' };
-export const MAX_CELL_CHARS: Record<CardType, number> = { vocabulary: 300, qa: 500 };
+export const LANGUAGE_NAMES: Record<Learned | Translation, string> = { de: 'German', en: 'English', fr: 'French', ru: 'Russian' };
+export const LEARNED_LANGUAGES: Learned[] = ['en', 'fr', 'ru'];
+export const TRANSLATION_LANGUAGES: Translation[] = ['de', 'en'];
+export const CARD_TYPES: CardType[] = ['vocabulary', 'textbook'];
+export const MAX_CELL_CHARS = 300;
 
-export const NOTE_MODELS = {
-  vocabulary: {
-    modelName: 'Wortkarten Vocabulary',
-    inOrderFields: ['German', 'English', 'French', 'LanguagePair', 'WortkartenID'],
-    cardTemplates: [
-      {
-        Name: 'German → English / French',
-        Front: '<div class="label">German</div><div class="word">{{German}}</div>',
-        Back: '{{FrontSide}}<hr id="answer"><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
-      },
-      {
-        Name: 'English / French → German',
-        Front: '<div class="label">{{LanguagePair}}</div><div class="word">{{#English}}{{English}}{{/English}}{{#French}}{{French}}{{/French}}</div>',
-        Back: '{{FrontSide}}<hr id="answer"><div class="word">{{German}}</div>',
-      },
-    ],
-    css: '.card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}',
-  },
-  qa: {
-    modelName: 'Wortkarten Q&A',
-    inOrderFields: ['Front', 'Back', 'WortkartenID'],
-    cardTemplates: [
-      {
-        Name: 'Question → Answer',
-        Front: '<div class="question">{{Front}}</div>',
-        Back: '{{FrontSide}}<hr id="answer"><div class="answer">{{Back}}</div>',
-      },
-    ],
-    css: '.card{font-family:Arial,sans-serif;text-align:left;color:#20251f;background:#faf9f5;max-width:640px;margin:0 auto;padding:12px}.question{font-size:24px;line-height:1.35}.answer{font-size:22px;line-height:1.4}',
-  },
+export function isPair(value: unknown): value is Pair {
+  if (typeof value !== 'string') return false;
+  const [learned, translation, ...rest] = value.split('-');
+  return !rest.length && LEARNED_LANGUAGES.includes(learned as Learned) && TRANSLATION_LANGUAGES.includes(translation as Translation) && learned !== translation;
+}
+
+export function isCardType(value: unknown): value is CardType {
+  return CARD_TYPES.includes(value as CardType);
+}
+
+export function pairParts(pair: Pair): { learned: Learned; translation: Translation } {
+  const [learned, translation] = pair.split('-') as [Learned, Translation];
+  return { learned, translation };
+}
+
+/** Display names of a pair's languages. */
+export function pairNames(pair: Pair): { learned: string; translation: string } {
+  const { learned, translation } = pairParts(pair);
+  return { learned: LANGUAGE_NAMES[learned], translation: LANGUAGE_NAMES[translation] };
+}
+
+// One note type for every pair; the language names travel in the note, so
+// the cards show which language is asked. Notes of the older types
+// (Wortkarten Vocabulary, Wortkarten Q&A) are left as they are.
+export const NOTE_MODEL = {
+  modelName: 'Wortkarten Language',
+  inOrderFields: ['Word', 'Translation', 'Language', 'TranslationLanguage', 'WortkartenID'],
+  cardTemplates: [
+    {
+      Name: 'Translation → Word',
+      Front: '<div class="label">{{TranslationLanguage}}</div><div class="word">{{Translation}}</div>',
+      Back: '{{FrontSide}}<hr id="answer"><div class="label">{{Language}}</div><div class="word">{{Word}}</div>',
+    },
+    {
+      Name: 'Word → Translation',
+      Front: '<div class="label">{{Language}}</div><div class="word">{{Word}}</div>',
+      Back: '{{FrontSide}}<hr id="answer"><div class="label">{{TranslationLanguage}}</div><div class="word">{{Translation}}</div>',
+    },
+  ],
+  css: '.card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}',
 } as const;
 
 export class CardError extends Error {}
@@ -46,10 +64,10 @@ export class CardError extends Error {}
 /** Length in characters (code points), as the cloud service counts them. */
 export const charCount = (value: string) => [...value].length;
 
-/** The TSV header the extraction service answers with for this request. */
-export function cardColumns(cardType: CardType, pair: Pair | ''): [string, string] {
-  if (cardType === 'qa') return ['Front', 'Back'];
-  return ['German', LANGUAGE_COLUMNS[pair as Pair]];
+/** The TSV header the extraction service answers with: translation column, then the learned language. */
+export function cardColumns(pair: Pair): [string, string] {
+  const names = pairNames(pair);
+  return [names.translation, names.learned];
 }
 
 /** Escapes a value for use inside a double-quoted Anki search term. */
@@ -93,32 +111,34 @@ export function unescapeHtml(value: string): string {
 
 /** Comparison form of a field: entities decoded, tags removed, case and whitespace folded. */
 export function normalize(value: string): string {
-  const plain = unescapeHtml(value).replace(/<[^>]*>/g, ' ');
+  // Russian textbooks mark stress with a combining acute: the stressed and the
+  // plain spelling are the same word. Only after a Cyrillic letter, so French é stays.
+  const plain = unescapeHtml(value).replace(/<[^>]*>/g, ' ').normalize('NFC').replace(/(\p{Script=Cyrillic})́/gu, '$1');
   return plain.toLowerCase().replace(/ß/g, 'ss').split(/\s+/).filter(Boolean).join(' ');
 }
 
-/** The card rows of a TSV answer: header checked, rows validated, exact pairs de-duplicated. */
-export function parseTsv(tsv: string, pair: Pair | '', cardType: CardType = 'vocabulary'): [string, string][] {
-  const expected = cardColumns(cardType, pair).map((cell) => cell.toLowerCase());
-  const maxCell = MAX_CELL_CHARS[cardType];
+const KNOWN_COLUMNS = new Set(Object.values(LANGUAGE_NAMES).map((name) => name.toLowerCase()));
+
+/** The card rows of a TSV answer as [translation, word]: header checked, rows validated, exact pairs de-duplicated. */
+export function parseTsv(tsv: string, pair: Pair): [string, string][] {
+  const columns = cardColumns(pair);
+  const expected = columns.map((cell) => cell.toLowerCase());
   let rows = tsv.replace(/\r\n?/g, '\n').split('\n').filter((line) => line.trim());
   if (!rows.length) return [];
   const header = rows[0].split('\t').map((cell) => cell.trim().replace(/^﻿/, '').toLowerCase());
-  const vocabularyHeader = header.length === 2 && header[0] === 'german' && ['english', 'french'].includes(header[1]);
   if (header.length === 2 && header[0] === expected[0] && header[1] === expected[1]) rows = rows.slice(1);
-  else if (cardType === 'vocabulary' && vocabularyHeader) throw new CardError(`The model returned the wrong language columns. Expected German and ${LANGUAGE_COLUMNS[pair as Pair]}.`);
-  else if (cardType === 'qa' && vocabularyHeader) throw new CardError('The extraction service returned vocabulary instead of question cards. It may need an update to support textbook pages.');
+  else if (header.length === 2 && header.every((cell) => KNOWN_COLUMNS.has(cell))) throw new CardError(`The model returned the wrong language columns. Expected ${columns[0]} and ${columns[1]}.`);
   const pairs: [string, string][] = [];
   const seen = new Set<string>();
   for (const line of rows) {
     const cells = line.split('\t');
     if (cells.length !== 2) throw new CardError('The model response was not valid two-column TSV. Please try the scan again.');
-    const [german, other] = cells.map((cell) => cell.trim());
-    if (!german || !other || charCount(german) > maxCell || charCount(other) > maxCell) throw new CardError('The model returned an empty or too-long card field.');
-    const key = `${normalize(german)}\t${normalize(other)}`;
+    const [translation, word] = cells.map((cell) => cell.trim());
+    if (!translation || !word || charCount(translation) > MAX_CELL_CHARS || charCount(word) > MAX_CELL_CHARS) throw new CardError('The model returned an empty or too-long card field.');
+    const key = `${normalize(translation)}\t${normalize(word)}`;
     if (!seen.has(key)) {
       seen.add(key);
-      pairs.push([german, other]);
+      pairs.push([translation, word]);
     }
   }
   return pairs;

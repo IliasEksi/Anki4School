@@ -7,6 +7,10 @@ export function existingNote(noteId: number, german: string, english: string): N
   return { noteId, fields: { German: { value: german }, English: { value: english }, French: { value: '' }, WortkartenID: { value: '' } } };
 }
 
+export function languageNote(noteId: number, word: string, translation: string): Note {
+  return { noteId, fields: { Word: { value: word }, Translation: { value: translation }, Language: { value: 'Russian' }, TranslationLanguage: { value: 'German' }, WortkartenID: { value: '' } } };
+}
+
 export function fakeAnki(options: { notes?: Map<number, Note>; decks?: Record<string, number>; models?: string[] } = {}) {
   const notes = options.notes ?? new Map<number, Note>();
   const decks = options.decks ?? { Default: 1 };
@@ -26,7 +30,7 @@ export function fakeAnki(options: { notes?: Map<number, Note>; decks?: Record<st
         return decks[name];
       }
       case 'modelNames': return [...models];
-      case 'modelFieldNames': return params.modelName === 'Wortkarten Q&A' ? ['Front', 'Back', 'WortkartenID'] : ['German', 'English', 'French', 'LanguagePair', 'WortkartenID'];
+      case 'modelFieldNames': return params.modelName === 'Wortkarten Language' ? ['Word', 'Translation', 'Language', 'TranslationLanguage', 'WortkartenID'] : ['German', 'English', 'French', 'LanguagePair', 'WortkartenID'];
       case 'createModel': calls.createModel.push(params); models.push(String(params.modelName)); return null;
       case 'findNotes': {
         const query = String(params.query);

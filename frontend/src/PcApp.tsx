@@ -6,9 +6,9 @@ import QRCode from 'qrcode';
 import { ArrowLeft, BookOpen, Check, ChevronDown, CircleAlert, KeyRound, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
 import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, listDecks, requestPermission, setAnkiApiKey, type Deck } from './anki';
 import { closeBatch, confirmBatch, createBatch, editEntry, IndexedDbBatchStore, pruneHistory, recheckBatch, setBatchDeck, type Batch, type ConfirmResult, type Entry } from './batches';
-import { CardError } from './cards';
 import { ackScan, CloudError, createSession, decodeAccessCode, extractOnPc, loadPcConfig, phoneLink, pollScans, savePcConfig, whoami, type PcConfig } from './cloud';
-import { Banner, message, ModeSwitch, pairName, PhotoPicker, plural, stored, store, timeAgo, useMode, usePhotos } from './ui';
+import { Banner, LanguagePicker, message, pageLabel, PhotoPicker, plural, stored, store, timeAgo, usePhotos, useSelection } from './ui';
+import { CardError, MAX_CELL_CHARS, pairNames } from './cards';
 
 const DECK_KEY = 'wortkarten-deck-name';
 const ANKI_POLL_MS = 5000;
@@ -163,7 +163,7 @@ export default function PcApp() {
   const [createDeckMode, setCreateDeckMode] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const { cardType, languagePair, mode, chooseMode } = useMode();
+  const { selection, pair, cardType, choose } = useSelection();
   const photos = usePhotos(setError);
 
   const configRef = useRef(config);
@@ -405,7 +405,7 @@ export default function PcApp() {
     if (!config || !photos.files.length || !consent) return;
     setBusy(true); setError(''); setNotice('');
     try {
-      const scan = await extractOnPc(config.token, photos.files, cardType, languagePair);
+      const scan = await extractOnPc(config.token, photos.files, cardType, pair);
       const created = await createBatch(batchStore, scan, deckName, 'pc');
       photos.clear(); setConsent(false);
       await loadBatches();
@@ -416,7 +416,7 @@ export default function PcApp() {
     } finally { setBusy(false); }
   }
 
-  function updateEntry(id: string, field: 'german' | 'other', value: string) {
+  function updateEntry(id: string, field: 'translation' | 'word', value: string) {
     setBatch((current) => current ? { ...current, entries: current.entries.map((entry) => entry.id === id ? { ...entry, [field]: value } : entry) } : current);
   }
 
@@ -425,7 +425,7 @@ export default function PcApp() {
     const batchId = batch.id;
     const task = (async () => {
       try {
-        const saved = await editEntry(batchStore, ankiRequest, batchId, entry.id, entry.german, entry.other);
+        const saved = await editEntry(batchStore, ankiRequest, batchId, entry.id, entry.translation, entry.word);
         setBatch((current) => current?.id === batchId ? { ...current, entries: current.entries.map((row) => row.id === saved.id ? saved : row) } : current);
         if (saved.duplicate) setIncludeIds((current) => current.filter((id) => id !== saved.id));
       } catch (caught) {
@@ -503,11 +503,10 @@ export default function PcApp() {
         <h2>Waiting for review</h2>
         <ul className="inbox-list">
           {openBatches.map((item) => {
-            const qa = item.card_type === 'qa';
             return <li key={item.id}>
               <button className="inbox-item" onClick={() => void openBatch(item.id)}>
                 <span>
-                  <b>{plural(item.entries.length, qa ? 'card' : 'word')} · {qa ? 'Textbook page' : `${pairName(item.language_pair)} ↔ German`}{(item.pages ?? 1) > 1 ? ` · ${item.pages} pages` : ''}</b>
+                  <b>{plural(item.entries.length, 'word')} · {pageLabel(item)}{(item.pages ?? 1) > 1 ? ` · ${item.pages} pages` : ''}</b>
                   <small>{item.source === 'phone' ? 'From the phone' : 'From this PC'} · {timeAgo(item.created_at)} · {item.deck_name || 'no deck chosen'}{pendingCount(item) < item.entries.length ? ` · ${pendingCount(item)} left` : ''}</small>
                 </span>
                 <ChevronDown size={18} className="rotate"/>
@@ -532,14 +531,14 @@ export default function PcApp() {
       <details className="pc-scan">
         <summary>Or scan photos on this PC</summary>
         <div className="scan">
+          <LanguagePicker selection={selection} onChange={choose} disabled={busy}/>
           <PhotoPicker photos={photos} busy={busy} onPhone={false}/>
-          <ModeSwitch mode={mode} onChange={chooseMode} disabled={busy}/>
           {photos.files.length > 0 && <label className="check-row">
             <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
             <span><b>Send {photos.files.length === 1 ? 'this photo' : `these ${photos.files.length} photos`} to {window.location.host}</b><small>Used once to read the {photos.files.length === 1 ? 'page' : 'pages'}, then discarded.</small></span>
           </label>}
           <button className="button-primary" onClick={() => void scanOnPc()} disabled={!photos.files.length || photos.preparing || !consent || busy}>
-            {busy ? <><LoaderCircle size={20} className="spin"/> {photos.files.length > 1 ? `Reading ${photos.files.length} pages…` : 'Reading the page…'}</> : <><ScanLine size={20}/> {cardType === 'qa' ? 'Make cards' : 'Find words'}</>}
+            {busy ? <><LoaderCircle size={20} className="spin"/> {photos.files.length > 1 ? `Reading ${photos.files.length} pages…` : 'Reading the page…'}</> : <><ScanLine size={20}/> Find words</>}
           </button>
         </div>
       </details>
@@ -549,10 +548,10 @@ export default function PcApp() {
   }
 
   function reviewView(current: Batch) {
-    const qa = current.card_type === 'qa';
-    const other = pairName(current.language_pair);
-    const noun = qa ? 'card' : 'word';
-    const labels = qa ? ['Question', 'Answer'] : ['German', other];
+    const names = pairNames(current.language_pair);
+    const noun = 'word';
+    // The learned word first, then its translation.
+    const fields = [['word', names.learned], ['translation', names.translation]] as const;
     const selectedCount = includeIds.length;
     const duplicateCount = current.entries.filter((entry) => entry.duplicate).length;
     const addedCount = current.entries.filter((entry) => entry.state === 'added').length;
@@ -563,7 +562,7 @@ export default function PcApp() {
         <button className="icon-button" onClick={() => void leaveBatch(false)} disabled={adding} aria-label="Back"><ArrowLeft size={22}/></button>
         <div>
           <h1>{plural(current.entries.length, noun)} found</h1>
-          <small>{qa ? 'Textbook page' : `${other} ↔ German`}{(current.pages ?? 1) > 1 ? ` · ${current.pages} pages` : ''} · {current.source === 'phone' ? 'from the phone' : 'from this PC'}{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}{current.rows_dropped ? ` · ${current.rows_dropped} unreadable rows skipped` : ''}{waiting ? ` · ${waiting} more waiting` : ''}</small>
+          <small>{pageLabel(current)}{(current.pages ?? 1) > 1 ? ` · ${current.pages} pages` : ''} · {current.source === 'phone' ? 'from the phone' : 'from this PC'}{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}{current.rows_dropped ? ` · ${current.rows_dropped} unreadable rows skipped` : ''}{waiting ? ` · ${waiting} more waiting` : ''}</small>
         </div>
         <button className="icon-button review-discard" onClick={() => { if (window.confirm('Discard this page? Cards already added stay in Anki.')) void leaveBatch(true); }} disabled={adding} aria-label="Discard this page" title="Discard this page"><Trash2 size={20}/></button>
       </div>
@@ -588,16 +587,11 @@ export default function PcApp() {
               const tag = entry.state === 'added' ? 'Added' : entry.state === 'failed' ? 'Not added' : entry.duplicate ? 'In deck' : '';
               return <li key={entry.id} className={`word ${locked ? 'is-locked' : ''} ${entry.state === 'added' ? 'is-added' : ''} ${entry.state === 'failed' ? 'is-failed' : ''}`}>
                 <label className="word-check" title={entry.duplicate ? 'Already in this deck; not added' : `Include this ${noun}`}>
-                  <input type="checkbox" checked={includeIds.includes(entry.id)} disabled={locked} onChange={() => toggleEntry(entry)} aria-label={`Include ${entry.german}`}/>
+                  <input type="checkbox" checked={includeIds.includes(entry.id)} disabled={locked} onChange={() => toggleEntry(entry)} aria-label={`Include ${entry.word}`}/>
                   <span className="checkmark">{entry.state === 'added' ? <Check size={16}/> : includeIds.includes(entry.id) && <Check size={16}/>}</span>
                 </label>
-                <div className={`word-terms ${qa ? 'is-qa' : ''}`}>
-                  {(['german', 'other'] as const).map((field, index) => {
-                    const props = { value: entry[field], readOnly: entry.state !== 'pending', onBlur: () => void saveEdit(entry), 'aria-label': labels[index], placeholder: labels[index] };
-                    return qa
-                      ? <textarea key={field} {...props} rows={1} maxLength={500} onChange={(event) => updateEntry(entry.id, field, event.target.value)}/>
-                      : <input key={field} {...props} maxLength={300} onChange={(event) => updateEntry(entry.id, field, event.target.value)}/>;
-                  })}
+                <div className="word-terms">
+                  {fields.map(([field, label]) => <input key={field} value={entry[field]} readOnly={entry.state !== 'pending'} onBlur={() => void saveEdit(entry)} aria-label={label} placeholder={label} maxLength={MAX_CELL_CHARS} onChange={(event) => updateEntry(entry.id, field, event.target.value)}/>)}
                 </div>
                 {tag && <span className="word-tag">{tag}</span>}
               </li>;
@@ -609,7 +603,7 @@ export default function PcApp() {
         {banner}
         {confirming
           ? <div className="confirm">
-              <p>Add {plural(selectedCount, 'note')} ({plural(selectedCount * (qa ? 1 : 2), 'card')}) to “{current.deck_name}”? Existing cards stay untouched.</p>
+              <p>Add {plural(selectedCount, 'note')} ({plural(selectedCount * 2, 'card')}) to “{current.deck_name}”? Existing cards stay untouched.</p>
               <div className="confirm-buttons">
                 <button className="button-secondary" onClick={() => setConfirming(false)} disabled={adding}>Cancel</button>
                 <button className="button-primary" onClick={() => void confirmAdd()} disabled={adding}>{adding ? <><LoaderCircle size={20} className="spin"/> Adding…</> : 'Add to Anki'}</button>

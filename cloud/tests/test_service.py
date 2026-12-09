@@ -56,28 +56,38 @@ def test_extract_returns_sanitized_tsv(client, monkeypatch):
     }
 
 
-def test_extract_qa_cards_from_a_textbook_page(client, monkeypatch):
+def test_extract_textbook_page_for_russian_into_english(client, monkeypatch):
     seen = {}
 
     def fake_provider(images, prompt, schema):
         seen.update(prompt=prompt, schema=schema)
         cards = [
             # A line break inside a JSON value becomes a space, not a broken row.
-            {"question": "Was ist Photosynthese?", "answer": "Umwandlung von Licht\nin chemische Energie"},
-            {"question": "Wer?", "answer": "x" * 501},
+            {"english": "to do,\nto make", "russian": "делать / сделать"},
+            {"english": "milk", "russian": "x" * 301},
         ]
         return json.dumps({"cards": cards})
 
     monkeypatch.setattr(service, "call_provider", fake_provider)
-    response = post_scan(client, data={"card_type": "qa", "format": "tsv"})
+    response = post_scan(client, data={"card_type": "textbook", "language_pair": "ru-en", "format": "tsv"})
     assert response.status_code == 200
-    assert response.json() == {"tsv": "Front\tBack\nWas ist Photosynthese?\tUmwandlung von Licht in chemische Energie\n", "rows_dropped": 1}
-    assert seen["prompt"] == service.build_prompt("qa", "")
-    assert '"question"' in seen["prompt"] and "same language as the page" in seen["prompt"]
-    assert "at most 25" not in seen["prompt"]
-    assert list(seen["schema"]["properties"]["cards"]["items"]["properties"]) == ["question", "answer"]
-    # language_pair is ignored for qa.
-    assert post_scan(client, data={"card_type": "qa", "language_pair": "de-es", "format": "tsv"}).status_code == 200
+    assert response.json() == {"tsv": "English\tRussian\nto do, to make\tделать / сделать\n", "rows_dropped": 1}
+    assert seen["prompt"] == service.build_prompt("textbook", "ru-en")
+    assert "textbook for learning Russian" in seen["prompt"] and "dictionary form" in seen["prompt"]
+    assert "aspect pair" in seen["prompt"]
+    assert list(seen["schema"]["properties"]["cards"]["items"]["properties"]) == ["english", "russian"]
+
+
+@pytest.mark.parametrize(
+    "pair, columns",
+    [("en-de", ("German", "English")), ("fr-de", ("German", "French")), ("ru-de", ("German", "Russian")),
+     ("fr-en", ("English", "French")), ("ru-en", ("English", "Russian"))],
+)
+def test_every_pair_has_translation_then_learned_columns(pair, columns):
+    for card_type in service.CARD_TYPES:
+        assert service.card_columns(card_type, pair) == columns
+        assert service.card_keys(card_type, pair) == tuple(column.lower() for column in columns)
+        assert columns[0] in service.build_prompt(card_type, pair) and columns[1] in service.build_prompt(card_type, pair)
 
 
 def test_extract_adds_missing_header_and_normalizes_crlf(client, monkeypatch):
@@ -114,6 +124,10 @@ def test_extract_rejects_bad_inputs(client, monkeypatch):
     assert post_scan(client, data={"language_pair": "de-es", "format": "tsv"}).status_code == 422
     assert post_scan(client, data={"card_type": "vocabulary", "format": "tsv"}).status_code == 422
     assert post_scan(client, data={"card_type": "cloze", "format": "tsv"}).status_code == 422
+    # The old Q&A card type is gone; an English-English pair makes no cards.
+    assert post_scan(client, data={"card_type": "qa", "language_pair": "en-de", "format": "tsv"}).status_code == 422
+    assert post_scan(client, data={"card_type": "textbook", "language_pair": "en-en", "format": "tsv"}).status_code == 422
+    assert post_scan(client, data={"card_type": "textbook", "format": "tsv"}).status_code == 422
     assert post_scan(client, files={"image": ("page.txt", b"text", "text/plain")}).status_code == 415
     assert post_scan(client, files={"image": ("big.png", b"x" * (service.MAX_IMAGE_BYTES + 1), "image/png")}).status_code == 413
     assert called == []
@@ -131,12 +145,6 @@ def test_extract_maps_provider_failures_to_502(client, monkeypatch):
 def test_sanitize_tsv_keeps_valid_rows_and_drops_junk():
     raw = "German\tEnglish\nder Baum\tthe tree\nbad row with three\tcells\there\n\t\nzu lang\t" + "x" * 301 + "\n"
     assert service.sanitize_tsv(raw, ("German", "English")) == ("German\tEnglish\nder Baum\tthe tree\n", 2)
-
-
-def test_sanitize_tsv_for_qa_uses_front_back_and_longer_cells():
-    answer = "y" * 500
-    raw = "front\tback\nQ1?\t" + answer + "\nQ2?\t" + "z" * 501 + "\n"
-    assert service.sanitize_tsv(raw, ("Front", "Back"), 500) == ("Front\tBack\nQ1?\t" + answer + "\n", 1)
 
 
 def test_json_cards_use_named_sides_and_drop_incomplete_cards():
@@ -158,14 +166,19 @@ def test_json_without_cards_is_a_502():
 
 def test_vocabulary_prompt_pins_the_german_side():
     prompt = service.build_prompt("vocabulary", "en-de")
-    assert '"german" always holds the German side' in prompt
+    assert '"english" always holds the English side and "german" the German side' in prompt
     assert '{"cards": [{"german": "...", "english": "..."}' in prompt
+
+
+def test_vocabulary_prompt_translates_into_the_chosen_language():
+    prompt = service.build_prompt("vocabulary", "fr-en")
+    assert "learning French" in prompt and "translate the word into English yourself" in prompt
 
 
 def test_gemini_config_sets_json_thinking_and_resolution(monkeypatch):
     monkeypatch.setattr(service, "THINKING_LEVEL", "MEDIUM")
     monkeypatch.setattr(service, "MEDIA_RESOLUTION", "HIGH")
-    config = service.gemini_config(service.card_schema("qa", ""))
+    config = service.gemini_config(service.card_schema("textbook", "fr-de"))
     assert config.response_mime_type == "application/json"
     assert config.response_json_schema["required"] == ["cards"]
     assert config.thinking_config.thinking_level.value == "MEDIUM"
