@@ -1,9 +1,10 @@
 // AnkiConnect, reached directly from the PC's browser tab. Browsers treat
 // http://127.0.0.1 as a secure origin, so the HTTPS page may call it; AnkiConnect
 // itself only answers origins the user allowed through requestPermission.
-// Chrome/Edge additionally gate calls to loopback behind the "local network
-// access" permission (Local Network Access): post() declares the fetch's target
-// address space, and ensureLocalNetworkAccess() asks for that permission.
+// Chrome/Edge additionally gate calls to loopback behind the Local Network
+// Access permission ("loopback-network"): post() declares the fetch's target
+// address space, and loopbackAccessState()/requestLoopbackAccess() gate on the
+// permission before any request is fired.
 import { ankiQuote, NOTE_MODEL, normalize } from './cards';
 
 export const ANKI_URL = 'http://127.0.0.1:8765';
@@ -60,21 +61,42 @@ export const ankiRequest: Anki = async (action, params = {}, timeoutMs = 5000) =
   return payload.result;
 };
 
-/** Chrome and Edge (Local Network Access) block a website's requests to
- *  127.0.0.1 until the user grants the site "local network access". Ask for
- *  that permission while the user is clicking, so the browser can show its
- *  prompt; browsers without the permission never block these requests, and a
- *  call without a user gesture may be refused — the next click retries. */
-export async function ensureLocalNetworkAccess(): Promise<void> {
-  // Permissions.request is Chrome-only and not in TS's DOM lib.
-  type ChromePermissions = Permissions & { request?(descriptor: PermissionDescriptor): Promise<PermissionStatus> };
+export type LoopbackAccess = PermissionState | 'unsupported';
+
+// Permissions.request is Chrome-only and not in TS's DOM lib.
+type ChromePermissions = Permissions & { request?(descriptor: PermissionDescriptor): Promise<PermissionStatus> };
+
+// Chrome 145+ split Local Network Access into granular permissions and
+// "loopback-network" is the one covering 127.0.0.1; "local-network-access" is
+// the older alias (Chrome 142-144). Unknown names reject, so try both.
+const LOOPBACK_PERMISSION_NAMES = ['loopback-network', 'local-network-access'];
+
+async function queryLoopbackAccess(permissions: ChromePermissions): Promise<LoopbackAccess> {
+  for (const name of LOOPBACK_PERMISSION_NAMES) {
+    try { return (await permissions.query({ name: name as PermissionName })).state; } catch { /* name unknown in this browser version */ }
+  }
+  return 'unsupported';
+}
+
+/** Loopback permission state without prompting. 'unsupported' means the
+ *  browser does not gate local network requests (Firefox, Safari, old Chrome). */
+export async function loopbackAccessState(): Promise<LoopbackAccess> {
   const permissions = (navigator as Navigator & { permissions?: ChromePermissions }).permissions;
-  if (!permissions?.query || !permissions.request) return;
-  const name = 'local-network-access' as PermissionName;
-  try {
-    const status = await permissions.query({ name });
-    if (status.state === 'prompt') await permissions.request({ name });
-  } catch { /* unsupported permission name, or no user gesture yet */ }
+  if (!permissions?.query) return 'unsupported';
+  return queryLoopbackAccess(permissions);
+}
+
+/** Chrome and Edge block a website's requests to 127.0.0.1 until the user
+ *  grants loopback access. Call this from a user gesture (a button click) so
+ *  the browser shows its prompt; never fire the first request on page load. */
+export async function requestLoopbackAccess(): Promise<LoopbackAccess> {
+  const permissions = (navigator as Navigator & { permissions?: ChromePermissions }).permissions;
+  if (!permissions?.query || !permissions.request) return 'unsupported';
+  if ((await queryLoopbackAccess(permissions)) !== 'prompt') return queryLoopbackAccess(permissions);
+  for (const name of LOOPBACK_PERMISSION_NAMES) {
+    try { await permissions.request({ name: name as PermissionName }); break; } catch { /* try the next name; also fails without a gesture */ }
+  }
+  return queryLoopbackAccess(permissions);
 }
 
 export type Permission = { permission: 'granted' | 'denied'; requireApikey?: boolean; version?: number };

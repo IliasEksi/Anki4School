@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { ArrowLeft, BookOpen, Check, ChevronDown, CircleAlert, KeyRound, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
-import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, ensureLocalNetworkAccess, listDecks, requestPermission, setAnkiApiKey, type Deck } from './anki';
+import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, listDecks, loopbackAccessState, requestLoopbackAccess, requestPermission, setAnkiApiKey, type Deck } from './anki';
 import { closeBatch, confirmBatch, createBatch, editEntry, IndexedDbBatchStore, pruneHistory, recheckBatch, setBatchDeck, type Batch, type ConfirmResult, type Entry } from './batches';
 import { ackScan, CloudError, createSession, decodeAccessCode, extractOnPc, loadPcConfig, phoneLink, pollScans, savePcConfig, whoami, type PcConfig } from './cloud';
 import { Banner, LanguagePicker, message, pageLabel, PhotoPicker, plural, stored, store, timeAgo, usePhotos, useSelection } from './ui';
@@ -19,6 +19,8 @@ type AnkiState =
   | { state: 'checking' }
   | { state: 'asking' }
   | { state: 'ok' }
+  | { state: 'needs-access' }
+  | { state: 'browser-denied' }
   | { state: 'unreachable' }
   | { state: 'denied' }
   | { state: 'needs-key'; error?: string }
@@ -109,9 +111,23 @@ function SetupCard({ config, onSaved, onClose }: { config: PcConfig | null; onSa
   </section>;
 }
 
-function AnkiHelp({ anki, onRetry, onKey }: { anki: AnkiState; onRetry: () => void; onKey: (key: string) => void }) {
+function AnkiHelp({ anki, onRetry, onKey, onAllow }: { anki: AnkiState; onRetry: () => void; onKey: (key: string) => void; onAllow: () => void }) {
   const [key, setKey] = useState('');
   if (anki.state === 'ok' || anki.state === 'checking') return null;
+  if (anki.state === 'needs-access') {
+    return <div className="alert alert-warning anki-help" role="status">
+      <CircleAlert size={16}/>
+      <span><b>Allow this site to reach Anki on this PC.</b> Chrome only lets a website call 127.0.0.1:8765 after you grant loopback access once; no request is sent until you do.</span>
+      <button className="button-secondary" onClick={onAllow}>Allow access</button>
+    </div>;
+  }
+  if (anki.state === 'browser-denied') {
+    return <div className="alert alert-warning anki-help" role="status">
+      <CircleAlert size={16}/>
+      <span>Chrome blocked loopback access for this site. Click the icon at the left of the address bar → site settings, and set <b>Loopback network</b> (or Local network) to Allow for <span className="mono">{window.location.host}</span>.</span>
+      <button className="link-button" onClick={onRetry}>Try again</button>
+    </div>;
+  }
   if (anki.state === 'asking') {
     return <div className="alert alert-warning" role="status"><LoaderCircle size={16} className="spin"/><span><b>Switch to Anki and click Yes.</b> Anki asks whether {window.location.host} may access it. If the browser asks about access to devices on your network, allow that too.</span></div>;
   }
@@ -205,9 +221,12 @@ export default function PcApp() {
     // A manual retry shows that something happens; background checks don't flicker.
     if (!silent) setAnki((current) => current.state === 'ok' ? current : { state: 'checking' });
     try {
-      // Chrome/Edge only let this page call 127.0.0.1:8765 after the user grants
-      // "local network access"; ask while the user clicked (e.g. Try again).
-      await ensureLocalNetworkAccess();
+      // Chrome/Edge gate calls to 127.0.0.1:8765 behind the "loopback-network"
+      // permission. While it is still "prompt", don't fire the blocked requests
+      // at all — wait for the user's click on "Allow access" in AnkiHelp.
+      const access = await loopbackAccessState();
+      if (access === 'prompt') { permissionGranted.current = false; setAnki({ state: 'needs-access' }); return; }
+      if (access === 'denied') { permissionGranted.current = false; setAnki({ state: 'browser-denied' }); return; }
       if (!permissionGranted.current) {
         // An allowed site gets its answer at once; a slow answer means Anki is
         // showing its "allow this site?" dialog, so say so.
@@ -227,6 +246,14 @@ export default function PcApp() {
       else if (/api key/i.test(message(caught))) setAnki({ state: 'needs-key', error: 'AnkiConnect did not accept the API key. Enter it again.' });
       else setAnki({ state: 'error', error: message(caught) });
     } finally { ankiInFlight.current = false; }
+  }
+
+  // Runs on the "Allow access" click, so the browser's loopback-network prompt
+  // is tied to a real user gesture; only then are requests to Anki fired.
+  async function allowLocalAccess() {
+    const access = await requestLoopbackAccess();
+    if (access === 'granted') { setAnki({ state: 'checking' }); void connectAnki(); }
+    else setAnki({ state: access === 'denied' ? 'browser-denied' : 'needs-access' });
   }
 
   // Keeps the chosen deck if it still exists. Only the first list picks a deck
@@ -495,7 +522,7 @@ export default function PcApp() {
   }
 
   const banner = <Banner error={error} notice={notice} onClose={() => { setError(''); setNotice(''); }}/>;
-  const ankiHelp = <AnkiHelp anki={anki} onRetry={() => void connectAnki()} onKey={(key) => { setAnkiApiKey(key); void connectAnki(); }}/>;
+  const ankiHelp = <AnkiHelp anki={anki} onRetry={() => void connectAnki()} onKey={(key) => { setAnkiApiKey(key); void connectAnki(); }} onAllow={() => void allowLocalAccess()}/>;
 
   function homeView() {
     if (!config) return null;
