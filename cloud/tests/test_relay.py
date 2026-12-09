@@ -85,10 +85,14 @@ def test_phone_scan_reaches_the_pc_inbox_until_acknowledged(client):
 
 
 def test_textbook_scan_keeps_its_language_pair(client, monkeypatch):
-    monkeypatch.setattr(service, "call_provider", lambda *args: '{"cards": [{"german": "Milch", "russian": "молоко"}]}')
+    answer = '{"page": {"language": "ru", "kind": "word_list"}, "cards": [{"german": "Milch", "russian": "молоко"}]}'
+    monkeypatch.setattr(service, "call_provider", lambda *args: answer)
     session = pair(client)
-    assert upload(client, session, data={"card_type": "textbook", "language_pair": "ru-de"}).status_code == 200
+    response = upload(client, session, data={"card_type": "textbook", "language_pair": "ru-de", "instructions": "only nouns"})
+    assert response.status_code == 200 and response.json()["page_kind"] == "word_list"
     scan = inbox(client, session).json()["scans"][0]
+    # The detected page kind is relayed; the instruction is not stored.
+    assert scan["page_kind"] == "word_list" and "instructions" not in scan
     assert scan["card_type"] == "textbook" and scan["language_pair"] == "ru-de" and scan["tsv"] == "German\tRussian\nMilch\tмолоко\n"
     assert upload(client, session, data={"card_type": "qa", "language_pair": "en-de"}).status_code == 422
 

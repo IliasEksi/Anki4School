@@ -249,7 +249,9 @@ def pending_scans(store, session_id: str, limit: int) -> list[dict]:
     return [scan for scan in store.list_scans(session_id, limit) if scan["expires_at"] > now]
 
 
-def add_scan(store, session_id: str, tsv: str, rows_dropped: int, card_type: str, language_pair: str, pages: int = 1) -> str:
+def add_scan(
+    store, session_id: str, tsv: str, rows_dropped: int, card_type: str, language_pair: str, pages: int = 1, page_kind: str | None = None
+) -> str:
     if len(pending_scans(store, session_id, MAX_PENDING_SCANS)) >= MAX_PENDING_SCANS:
         raise HTTPException(status_code=429, detail="Too many pages are waiting for the PC. Open Wortkarten on the PC to collect them first.")
     scan_id = uuid.uuid4().hex
@@ -263,6 +265,7 @@ def add_scan(store, session_id: str, tsv: str, rows_dropped: int, card_type: str
             "card_type": card_type,
             "language_pair": language_pair,
             "pages": pages,
+            "page_kind": page_kind,
             "created_at": now,
             "expires_at": now + SCAN_LIFETIME,
         },
@@ -278,5 +281,6 @@ def scan_payload(scan: dict) -> dict:
         "card_type": scan["card_type"],
         "language_pair": scan["language_pair"],
         "pages": scan.get("pages", 1),
+        "page_kind": scan.get("page_kind"),
         "created_at": iso(scan["created_at"]),
     }

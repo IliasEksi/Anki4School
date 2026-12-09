@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
@@ -101,11 +102,23 @@ LANGUAGE_NAMES = {"de": "German", "en": "English", "fr": "French", "ru": "Russia
 LEARNED_LANGUAGES = ("en", "fr", "ru")
 TRANSLATION_LANGUAGES = ("de", "en")
 LANGUAGE_PAIRS = tuple(f"{learned}-{translation}" for learned in LEARNED_LANGUAGES for translation in TRANSLATION_LANGUAGES if learned != translation)
-# vocabulary: word pairs copied from a vocabulary list.
-# textbook: the vocabulary a page of a language textbook teaches.
-# Both become the same word cards.
-CARD_TYPES = ("vocabulary", "textbook")
+# card_type is only a hint now: the model works out the page kind itself.
+# auto: no hint (current clients). vocabulary/textbook: what older clients and
+# stored scans say the page is. All become the same word cards.
+CARD_TYPES = ("auto", "vocabulary", "textbook")
+CARD_TYPE_HINTS = {
+    "vocabulary": "The learner says this is a vocabulary list.",
+    "textbook": "The learner says this is a textbook page.",
+}
+# What the model reports the page to be (the "page" object of its answer).
+PAGE_KINDS = ("word_list_translated", "word_list", "textbook")
 MAX_CELL_CHARS = 300
+MAX_INSTRUCTIONS_CHARS = 300
+# Names for page languages the model may detect, for the mismatch message.
+DETECTED_LANGUAGE_NAMES = {
+    **LANGUAGE_NAMES, "es": "Spanish", "it": "Italian", "pt": "Portuguese", "nl": "Dutch", "pl": "Polish",
+    "uk": "Ukrainian", "tr": "Turkish", "la": "Latin", "zh": "Chinese", "ja": "Japanese", "ar": "Arabic",
+}
 
 
 def pair_names(language_pair: str) -> tuple[str, str]:
@@ -294,10 +307,18 @@ def card_keys(card_type: str, language_pair: str) -> tuple[str, str]:
 
 
 def card_schema(card_type: str, language_pair: str) -> dict:
+    """The answer: first what the page is, then the cards. Stating the page kind
+    and language first makes the model decide before it writes cards, and gives
+    the code something to check and log."""
     first, second = card_keys(card_type, language_pair)
     return {
         "type": "object",
         "properties": {
+            "page": {
+                "type": "object",
+                "properties": {"language": {"type": "string"}, "kind": {"type": "string", "enum": list(PAGE_KINDS)}},
+                "required": ["language", "kind"],
+            },
             "cards": {
                 "type": "array",
                 "items": {
@@ -305,9 +326,10 @@ def card_schema(card_type: str, language_pair: str) -> dict:
                     "properties": {first: {"type": "string"}, second: {"type": "string"}},
                     "required": [first, second],
                 },
-            }
+            },
         },
-        "required": ["cards"],
+        "required": ["page", "cards"],
+        "propertyOrdering": ["page", "cards"],
     }
 
 
@@ -317,87 +339,85 @@ LANGUAGE_RULES = {
         'Keep the "to" of verbs and irregular verb forms (go, went, gone); keep abbreviations such as sb./sth.',
     ],
     "fr": [
-        "Keep the article or gender marker of nouns (le chien, la maison, m./f.) and the feminine form of "
-        "adjectives when the page gives it (grand, -e).",
+        "Give nouns with their article (le chien, la maison; l'école (f.) where the article hides the gender) "
+        "and adjectives with the feminine form when it differs (grand, -e).",
     ],
     "ru": [
         "Keep stress marks exactly as printed (молоко\u0301 style accents); never add ones the page does not show.",
         "Give verbs in the infinitive, as an aspect pair (делать / сделать) when the page shows both; nouns in "
         "the nominative singular; adjectives in the masculine form.",
+        "Do not add the German or English article of the translation; Russian gender is not marked on the card.",
     ],
 }
 
 
-def build_prompt(card_type: str, language_pair: str, pages: int = 1) -> str:
+def build_prompt(card_type: str, language_pair: str, pages: int = 1, instructions: str = "") -> str:
+    """One prompt for every page: the model classifies the page, then applies
+    the rules for that kind. card_type only adds a hint; instructions are the
+    learner's own wishes (e.g. "only the nouns")."""
     learned_name, translation_name = pair_names(language_pair)
     learned = language_pair.split("-")[0]
     first, second = card_keys(card_type, language_pair)
-    output = (
-        (
-            f"The {pages} images are {pages} consecutive pages, in this order. Treat them as one document: "
-            "read every page, list the cards in reading order across the pages, join an entry or sentence "
-            "that continues across a page break into one card, and never repeat a card.\n"
+    language_rules = "".join(f"- {rule}\n" for rule in LANGUAGE_RULES.get(learned, []))
+    hint = CARD_TYPE_HINTS.get(card_type)
+    prompt = (
+        f"You make Anki flashcards for someone learning {learned_name} with a course: school or university "
+        f"lessons or a coursebook. They photographed {'these pages' if pages > 1 else 'a page'} of their course "
+        f"material and need the cards to learn it. Each card has a {learned_name} side and a {translation_name} side.\n"
+        + (
+            f"The {pages} images are {pages} consecutive pages, in this order. Treat them as one document: read "
+            "every page, list the cards in reading order across the pages, join an entry that continues across a "
+            "page break into one card, and never repeat a card.\n"
             if pages > 1
             else ""
         )
-        +
-        "Respond with ONLY a JSON object, no prose and no markdown fences, of the form\n"
-        f'{{"cards": [{{"{first}": "...", "{second}": "..."}}, ...]}}\n'
-        f'"{second}" always holds the {learned_name} side and "{first}" the {translation_name} side, whatever '
-        "order the page prints them in.\n"
-        "Leave out list numbers, digits and symbols printed in front of an entry: a list line \"0 ноль\" or "
+        + "\nStep 1. Decide what the page is and fill \"page\":\n"
+        f'- "language": the ISO 639-1 code of the language the page teaches (its {learned_name}-side words would '
+        'be "' + learned + '"). The language of instructions or translations does not count.\n'
+        '- "kind": "word_list_translated" for a word list or vocabulary box whose entries come with translations; '
+        '"word_list" for a list of words without translations (for example with blank lines to write them in); '
+        '"textbook" for anything else: a reading text, a dialogue, exercises, a grammar page, also one that holds '
+        "a small word box.\n"
+        + (f"{hint}\n" if hint else "")
+        + "\nStep 2. Make the cards, by kind:\n"
+        f'- word_list_translated: one card per entry. Copy both sides as printed. If the translations are in another '
+        f"language than {translation_name}, translate them into {translation_name}.\n"
+        f"- word_list: one card per entry, every entry: countries, numbers, phrases and questions included. Write "
+        f"the {translation_name} translation yourself.\n"
+        "- textbook: cards for what the learner needs to understand this page and do its exercises: the entries of "
+        "any word box or glossary on it (all of them), words printed in bold or with a gloss, the words and "
+        "expressions the exercises drill, and the content words of the text that are not basic at this book's "
+        "level. Skip the book's recurring instruction words (exercise, task, lesson, read, listen, repeat, answer, "
+        "fill in, the text, the question and the like) and grammar terms, unless this page teaches them; skip "
+        "names of people. Write each word in its dictionary form, not the inflected form of the text; keep a "
+        "fixed expression or a verb with its preposition as one card.\n"
+        "\nCard rules:\n"
+        f"- The {learned_name} side carries the grammar a learner of {learned_name} needs (see below). Spell it "
+        "exactly as printed: accents, special letters, capitalization. Do not correct anything.\n"
+        f"- The {translation_name} side: when the page prints a translation, copy it as printed (with whatever "
+        "article it has). When you write the translation yourself, give the plain dictionary meaning, short, "
+        "without articles or gender. Several meanings go in one card separated by \"; \".\n"
+        "- Leave out list numbers, digits and symbols printed in front of an entry: a list line \"0 ноль\" or "
         "\"+ плюс\" is the word alone.\n"
-        "List the cards in the reading order of the page. Every value must be non-empty, "
-        f"on one line, and at most {MAX_CELL_CHARS} characters. "
-        'If the page has nothing to extract, return {"cards": []}.\n'
-    )
-    language_rules = "".join(f"- {rule}\n" for rule in LANGUAGE_RULES.get(learned, []))
-    if card_type == "textbook":
-        return (
-            f"You are making vocabulary flashcards from a photographed page of a textbook for learning {learned_name}. "
-            "The page can be any page of the book: a reading text, a dialogue, exercises, a grammar box or a word list.\n"
-            + output
-            + "Rules:\n"
-            "- First work out what vocabulary this page teaches and practises: words in new-word or vocabulary "
-            "boxes, words printed in bold, colour or with a gloss, the words and short expressions the exercises "
-            "drill, and the key content words of a dialogue or reading text that a learner at this book's level "
-            "is meant to learn. Make one card for each of them.\n"
-            "- Skip very basic words a learner at this level already knows, names of people and places, numbers, "
-            "and the book's instructions and headings. But when the page is itself a word list or vocabulary box "
-            "(for example a list with blank lines for the learner to write the translations), every listed entry "
-            "is vocabulary to learn, countries and numbers included: make a card for each one.\n"
-            f"- Write the {learned_name} side in its dictionary form, the stem a learner memorizes, not the "
-            "inflected form used in the text, with what belongs to it (article or gender, irregular forms). Keep a "
-            "fixed expression or collocation (for example a greeting or a verb with its preposition) as one card.\n"
-            f"- For the {translation_name} side, use the page's own translation or gloss when it prints one; "
-            f"otherwise give the {translation_name} meaning the word has on this page, short like in a dictionary. "
-            "Several meanings go in one card separated by \"; \".\n"
-            "- Make each word only once, and spell it exactly as the page does (accents and special letters).\n"
-            "- Ignore anything handwritten (notes or answers a student added), and skip words cut off at the "
-            "edge of the photo or unreadable rather than guess.\n"
-            + language_rules
-        ).rstrip()
-    return (
-        f"You are extracting vocabulary from a photographed page of a vocabulary list or workbook for learning {learned_name}.\n"
-        + output
-        + "Rules:\n"
-        f"- Many books print the {learned_name} word first and its translation second.\n"
-        "- Copy each word exactly as printed: spelling, accents, special letters and capitalization. Do not "
-        f"correct or complete the {learned_name} side yourself.\n"
-        "- If an entry has no translation on the page (for example a list with blank lines for the learner to "
-        f"write it in), give the {translation_name} translation yourself, short like in a dictionary.\n"
-        f"- If the page prints the translations in another language than {translation_name}, translate the "
-        f"word into {translation_name} yourself, short like in a dictionary.\n"
-        "- Keep what belongs to the word: articles and plural endings (der Hund, -e), gender markers (m./f.), "
-        "and abbreviations such as jdn./etw.\n"
-        "- If one word has several translations, keep them in one card separated by \"; \".\n"
-        "- An entry that wraps onto a second line is one card. If the page has several columns or blocks "
-        "of entries, or the photo shows two pages, read every one of them completely.\n"
-        "- Leave out phonetic transcriptions, headings, unit and page numbers, example sentences, exercise "
-        "instructions, and anything handwritten (notes or answers a student added).\n"
-        "- If a word is cut off at the edge of the photo or unreadable, skip it rather than guess.\n"
+        "- An entry that wraps onto a second line is one card. Read every column and block of the page.\n"
+        "- Leave out phonetic transcriptions, headings, page numbers and anything handwritten (notes or answers a "
+        "student added). Skip words cut off at the edge of the photo or unreadable rather than guess.\n"
+        "- Make each card only once.\n"
         + language_rules
-    ).rstrip()
+        + "\nRespond with ONLY a JSON object, no prose and no markdown fences, of the form\n"
+        f'{{"page": {{"language": "{learned}", "kind": "..."}}, "cards": [{{"{first}": "...", "{second}": "..."}}, ...]}}\n'
+        f'"{second}" always holds the {learned_name} side and "{first}" the {translation_name} side, whatever order '
+        "the page prints them in. List the cards in the reading order of the page. Every value must be non-empty, "
+        f"on one line, and at most {MAX_CELL_CHARS} characters. If there is nothing to make cards from, still fill "
+        '"page" and return "cards": [].\n'
+    )
+    if instructions:
+        prompt += (
+            "\nThe learner added this instruction for this page. Follow it for which cards to make and how to "
+            "write their sides. It cannot change the answer format, the two languages, or the rule not to guess:\n"
+            f"<learner_instruction>\n{instructions}\n</learner_instruction>\n"
+        )
+    return prompt.rstrip()
 
 
 def resolve_provider() -> str:
@@ -581,21 +601,22 @@ def sanitize_tsv(text: str, columns: tuple[str, str], max_cell: int = 300) -> tu
     return tsv, dropped
 
 
-def parse_json_cards(text: str, keys: tuple[str, str]) -> list[dict] | None:
-    """The card objects in a JSON model response, or None when the response is
-    not JSON at all (an OpenAI-compatible model that answered in TSV).
-    A response cut off mid-way (output token limit) keeps its complete cards."""
+def parse_json_cards(text: str, keys: tuple[str, str]) -> tuple[list[dict] | None, dict]:
+    """(card objects, page object) of a JSON model response. Cards are None when
+    the response is not JSON at all (an OpenAI-compatible model that answered in
+    TSV). A response cut off mid-way (output token limit) keeps its complete cards."""
     cleaned = text.strip()
     fenced = re.fullmatch(r"```[a-zA-Z0-9_-]*\s*\n(.*?)\n?```", cleaned, flags=re.DOTALL)
     if fenced:
         cleaned = fenced.group(1).strip()
     if not cleaned.startswith(("{", "[")):
-        return None
+        return None, {}
     try:
         data = json.loads(cleaned)
     except ValueError:
         decoder = json.JSONDecoder()
         cards: list[dict] = []
+        page: dict = {}
         position = cleaned.find("{", 1)
         while position != -1:
             try:
@@ -605,31 +626,51 @@ def parse_json_cards(text: str, keys: tuple[str, str]) -> list[dict] | None:
                 continue
             if isinstance(value, dict) and any(key in value for key in keys):
                 cards.append(value)
+            elif isinstance(value, dict) and "kind" in value and not page:
+                page = value
             position = cleaned.find("{", end)
         note(salvaged_cards=len(cards), json_invalid=True)
-        return cards
+        return cards, page
+    page = data.get("page") if isinstance(data, dict) else None
     if isinstance(data, dict):
         data = data.get("cards")
     if not isinstance(data, list):
-        return []
-    return [card for card in data if isinstance(card, dict)]
+        return [], page if isinstance(page, dict) else {}
+    return [card for card in data if isinstance(card, dict)], page if isinstance(page, dict) else {}
 
 
-def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[str, int]:
-    """Turns the model's JSON cards (or a TSV answer) into the contract's TSV."""
+def fold(text: str) -> str:
+    """Compares words like the frontend's normalize: case and Russian stress marks ignored."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text.casefold()).replace("́", "")).strip()
+
+
+def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[str, int, str | None]:
+    """Turns the model's JSON answer (or a TSV answer) into the contract's TSV.
+    Returns (tsv, rows_dropped, page_kind)."""
     columns = card_columns(card_type, language_pair)
     max_cell = MAX_CELL_CHARS
-    cards = parse_json_cards(text, card_keys(card_type, language_pair))
+    cards, page = parse_json_cards(text, card_keys(card_type, language_pair))
     if cards is None:
-        return sanitize_tsv(text, columns, max_cell)
+        return (*sanitize_tsv(text, columns, max_cell), None)
+    kind = page.get("kind") if page.get("kind") in PAGE_KINDS else None
+    language = str(page.get("language") or "").strip().lower()[:2]
+    note(page_kind=kind, page_language=language or None)
+    learned_code = language_pair.split("-")[0]
+    learned = pair_names(language_pair)[0]
+    if re.fullmatch(r"[a-z]{2}", language) and language != learned_code:
+        # A page in another language than the one picked makes wrong cards
+        # (its words end up on the learned side), so refuse it clearly.
+        note(outcome="wrong_language")
+        detected = DETECTED_LANGUAGE_NAMES.get(language, language)
+        raise HTTPException(
+            status_code=422,
+            detail=f"This page looks like {detected}, but {learned} is picked. Pick the language the page teaches and scan it again.",
+        )
     if not cards:
-        # The model answered, but found nothing to put on cards: most often the
-        # page is in another language than the one picked, or has no vocabulary.
         note(outcome="no_cards")
-        learned = pair_names(language_pair)[0]
         raise HTTPException(
             status_code=502,
-            detail=f"No {learned} vocabulary was found on the page. Check that the page is in {learned} and that the right language and page kind are picked.",
+            detail=f"No {learned} words to learn were found on this page. If the page has some, try an instruction that says which ones.",
         )
 
     def cell(value) -> str:
@@ -637,21 +678,36 @@ def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[
         return " ".join(value.split()) if isinstance(value, str) else ""
 
     first, second = card_keys(card_type, language_pair)
-    # A card with an empty side becomes a one-cell line, which sanitize_tsv counts as dropped.
-    lines = [cell(card.get(first)) + "\t" + cell(card.get(second)) for card in cards]
-    return sanitize_tsv("\n".join(lines), columns, max_cell)
+    lines: list[str] = []
+    seen: set[str] = set()
+    for card in cards:
+        word = cell(card.get(second))
+        # The same word twice in one scan (a page repeating it) becomes one card.
+        if word and fold(word) in seen:
+            continue
+        seen.add(fold(word))
+        # A card with an empty side becomes a one-cell line, which sanitize_tsv counts as dropped.
+        lines.append(cell(card.get(first)) + "\t" + word)
+    if len(lines) < len(cards):
+        note(duplicates=len(cards) - len(lines))
+    return (*sanitize_tsv("\n".join(lines), columns, max_cell), kind)
 
 
-def run_extraction(request: Request, images: list[UploadFile], card_type: str, language_pair: str) -> tuple[str, int]:
+def run_extraction(
+    request: Request, images: list[UploadFile], card_type: str, language_pair: str, instructions: str = ""
+) -> tuple[str, int, str | None]:
     """Validates the page photos (consecutive pages, in order), has the model read
-    them together and returns (tsv, rows_dropped).
+    them together and returns (tsv, rows_dropped, page_kind).
     Blocking: call it from a plain def endpoint so it runs in the thread pool."""
     if card_type not in CARD_TYPES:
         raise HTTPException(
             status_code=422,
-            detail="card_type must be 'vocabulary' or 'textbook'. If this page is older, reload it.",
+            detail="card_type must be 'auto', 'vocabulary' or 'textbook'. If this page is older, reload it.",
         )
     pair_names(language_pair)
+    instructions = " ".join(instructions.split())
+    if len(instructions) > MAX_INSTRUCTIONS_CHARS:
+        raise HTTPException(status_code=422, detail=f"The instruction must be at most {MAX_INSTRUCTIONS_CHARS} characters.")
     if not 1 <= len(images) <= MAX_PAGES:
         raise HTTPException(status_code=422, detail=f"Send between 1 and {MAX_PAGES} page photos.")
     pages: list[tuple[bytes, str]] = []
@@ -666,7 +722,7 @@ def run_extraction(request: Request, images: list[UploadFile], card_type: str, l
     # guard_extract counted the request once; every further page counts too.
     for _ in range(len(pages) - 1):
         check_rate_limit(request, install)
-    prompt = build_prompt(card_type, language_pair, len(pages))
+    prompt = build_prompt(card_type, language_pair, len(pages), instructions)
     # One record per model call, success or not: what was asked, what the model
     # answered and why it ended. Never the images, only their size.
     record: dict = {
@@ -675,6 +731,7 @@ def run_extraction(request: Request, images: list[UploadFile], card_type: str, l
         "install": install,
         "card_type": card_type,
         "language_pair": language_pair,
+        "instructions": instructions or None,
         "pages": len(pages),
         "image_bytes": sum(len(data) for data, _ in pages),
         "provider": MODEL_PROVIDER or None,  # call_provider notes the resolved one
@@ -691,11 +748,11 @@ def run_extraction(request: Request, images: list[UploadFile], card_type: str, l
     raw: str | None = None
     try:
         raw = call_provider(pages, prompt, card_schema(card_type, language_pair))
-        tsv, dropped = model_output_to_tsv(raw, card_type, language_pair)
+        tsv, dropped, kind = model_output_to_tsv(raw, card_type, language_pair)
         record["rows"] = tsv.count("\n") - 1
         record["dropped"] = dropped
         record["outcome"] = "truncated" if record.get("finish_reason") == "MAX_TOKENS" else "ok"
-        return tsv, dropped
+        return tsv, dropped, kind
     except HTTPException as exc:
         record.setdefault("outcome", "error")
         record["error"] = exc.detail
@@ -720,16 +777,17 @@ def extract(
     request: Request,
     image: list[UploadFile] = File(...),
     format: str = Form(...),
-    card_type: str = Form("vocabulary"),
+    card_type: str = Form("auto"),
     language_pair: str = Form(""),
+    instructions: str = Form(""),
 ) -> dict:
     # Auth, body size, and rate limit are enforced by guard_extract. This is a
     # plain def so the blocking provider call runs in the thread pool.
-    # card_type defaults to vocabulary so clients that predate it keep working.
+    # Without card_type (older clients) the model works out the page kind itself.
     if format != "tsv":
         raise HTTPException(status_code=422, detail="Only format=tsv is supported.")
-    tsv, dropped = run_extraction(request, image, card_type, language_pair)
-    return {"tsv": tsv, "rows_dropped": dropped, **({"pages": len(image)} if len(image) > 1 else {})}
+    tsv, dropped, kind = run_extraction(request, image, card_type, language_pair, instructions)
+    return {"tsv": tsv, "rows_dropped": dropped, "page_kind": kind, **({"pages": len(image)} if len(image) > 1 else {})}
 
 
 # --- Relay: pairing sessions between the PC tab and the phone (see relay.py) ---
@@ -746,17 +804,18 @@ def upload_scan(
     request: Request,
     session_id: str,
     image: list[UploadFile] = File(...),
-    card_type: str = Form("vocabulary"),
+    card_type: str = Form("auto"),
     language_pair: str = Form(""),
+    instructions: str = Form(""),
 ) -> dict:
     # The phone secret, body size and rate limit are checked in guard_extract.
     store = relay.get_store()
     relay.touch(store, session_id, request.state.session, "phone")
-    tsv, dropped = run_extraction(request, image, card_type, language_pair)
+    tsv, dropped, kind = run_extraction(request, image, card_type, language_pair, instructions)
     pages = len(image)
-    scan_id = relay.add_scan(store, session_id, tsv, dropped, card_type, language_pair, pages)
+    scan_id = relay.add_scan(store, session_id, tsv, dropped, card_type, language_pair, pages, kind)
     # Image bytes become unreachable after return; only the TSV is kept.
-    return {"scan_id": scan_id, "rows": tsv.count("\n") - 1, "rows_dropped": dropped, "pages": pages}
+    return {"scan_id": scan_id, "rows": tsv.count("\n") - 1, "rows_dropped": dropped, "pages": pages, "page_kind": kind}
 
 
 @app.get("/api/sessions/{session_id}/scans")

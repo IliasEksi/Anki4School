@@ -5,10 +5,15 @@ Wortkarten turns photos of school pages into Anki cards. It's a website, and the
 - **On the PC**, open the Wortkarten website in Chrome, Edge or Firefox. That tab is the link to Anki: it talks to AnkiConnect on the same PC, shows the cards for review, flags likely duplicates in the chosen deck, and adds only the cards you confirm. Existing notes are never modified or deleted.
 - **On the phone**, open the pairing link shown on the PC (a QR code) once. After that the phone photographs pages and sends them to the cloud service, which reads them with a multimodal model. The cards then appear in the PC tab. The phone and the PC never connect to each other directly, so it works on any network, mobile data included.
 
-First choose the language you learn (English, French or Russian) and the language its words are translated into (German or English). Then choose what's on the page:
+Choose the language you learn (English, French or Russian) and the language its words are translated into (German or English), then photograph pages of your course material. The model works out what each page is:
 
-- **Vocab sheet**: a vocabulary list. The word pairs are copied as printed (and translated when the list uses another language than the one you chose).
-- **Textbook page**: any page of a textbook for that language, such as a reading text, a dialogue or exercises. The model works out which words and expressions the page teaches and makes a card for each, in dictionary form, with the page's own translation or one it writes.
+- **Word list with translations**: the pairs are copied as printed (and translated when the list uses another language than the one you chose).
+- **Word list without translations** (for example with blank lines to fill in): every entry becomes a card, and the model writes the translations. The review says so, so you can check them.
+- **Textbook page**: a reading text, a dialogue, exercises. The model picks the words you need to understand the page and do its exercises, in dictionary form, and skips the book's recurring instruction words (exercise, read, listen…) and names.
+
+Grammar goes on the side of the language you learn (French articles, Russian aspect pairs); the translation side is the plain meaning. A page in another language than the one chosen is refused with a message naming the language found.
+
+Optionally add an **instruction** for a scan, such as `only the nouns`, `only the words in the blue box` or `add the plural`. The last five instructions are offered as one-tap buttons; the field starts empty for every scan.
 
 Each note (type `Wortkarten Language`, fields `Word`, `Translation`, `Language`, `TranslationLanguage`) creates cards in both directions. Notes added by earlier versions (types `Wortkarten Vocabulary` and `Wortkarten Q&A`) stay as they are and still count when duplicates are checked.
 
@@ -26,7 +31,7 @@ Then photograph a page on the phone, choose what's on it, and tap **Send to the 
 ## Privacy
 
 - The user consents before each photo is sent. The service reads the photo in memory to extract the cards and does not store or log it. The model provider receives the image: review its retention and cost terms.
-- For troubleshooting, the service logs one record per scan in Cloud Logging (kept 30 days by default): the install name, language and page kind, model settings, token counts, the outcome and the model's answer (the card text). Never the photo, only its size.
+- For troubleshooting, the service logs one record per scan in Cloud Logging (kept 30 days by default): the install name, language, your instruction, the detected page kind, model settings, token counts, the outcome and the model's answer (the card text). Never the photo, only its size.
 - The extracted card text is kept in the cloud (Firestore, EU multi-region by default) only until the PC tab collects it, and for at most 24 hours.
 - The PC browser keeps reviewed pages (card text and Anki note ids, for safe retries) in its own storage for 30 days.
 - The phone's pairing secret is in the link's `#` fragment, which browsers never send to a server. Anyone with that link can send pages to your PC, so don't share it; "Pair a phone again" revokes it.
@@ -43,7 +48,9 @@ An access code contains the service address, so it only works on the website of 
 
 ### Troubleshooting a scan
 
-A failed scan shows `Ref: <id>` in the app. `PROJECT=<project> cloud/logs.sh <id>` prints that scan's record: what was picked, the model's settings, tokens, why it stopped (`finish_reason`), the `outcome` and the model's raw answer. `cloud/logs.sh recent` lists the last scans, one per line, and `cloud/logs.sh failures` only the ones that did not end `ok`. Outcomes: `ok`, `truncated` (hit the output limit; complete cards were kept), `no_cards` (the model found nothing, usually the wrong language or page kind picked), `no_rows` (cards without both sides), `empty`, `blocked`, `timeout`, `provider_error`, `error`.
+A failed scan shows `Ref: <id>` in the app. `PROJECT=<project> cloud/logs.sh <id>` prints that scan's record: what was picked, the model's settings, tokens, why it stopped (`finish_reason`), the `outcome` and the model's raw answer. `cloud/logs.sh recent` lists the last scans, one per line, and `cloud/logs.sh failures` only the ones that did not end `ok`. Outcomes: `ok`, `truncated` (hit the output limit; complete cards were kept), `wrong_language` (the page teaches another language than the one picked), `no_cards` (the model found nothing to learn on the page), `no_rows` (cards without both sides), `empty`, `blocked`, `timeout`, `provider_error`, `error`. The record also has the detected `page_kind` and `page_language`.
+
+To check a prompt change, `cloud/eval.py` runs a set of page photos through the service with the real model and checks card counts, the page kind and words that must or must not appear. The cases are kept outside the repo (course pages are copyrighted): see the top of `eval.py` for the case format.
 
 ## Development and tests
 

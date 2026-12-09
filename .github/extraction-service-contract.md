@@ -17,7 +17,8 @@ An access code is `wk1-` followed by base64url (no padding) of `<BASE> <token>`,
 - Header: `Authorization: Bearer <token>`, the install's token. Requests without a valid token get `401`.
 - Fields:
   - `image` (file, required, repeatable): the page photo. Send the field 1 to 6 times for consecutive pages, in reading order: the service reads them together as one document (an entry that continues across a page break becomes one card, no card is repeated) and answers with one TSV. Content type `image/jpeg`, `image/png`, or `image/webp`; each at most 12 MiB. `422` for more than 6 images.
-  - `card_type` (string, optional): what is on the page. `vocabulary` (the default when the field is absent): a vocabulary list, copied as printed. `textbook`: any page of a textbook for the learned language; the service picks the vocabulary the page teaches, in dictionary form, and translates it where the page doesn't. Both produce the same word cards. Any other value (including the removed `qa`) is `422`.
+  - `card_type` (string, optional): `auto` (the default when the field is absent): the service works out what the page is (see `page_kind`). `vocabulary` or `textbook` (sent by older clients) only tell the model what the user said the page is. All produce the same word cards. Any other value (including the removed `qa`) is `422`.
+  - `instructions` (string, optional): the learner's own instruction for this scan, for example `only the nouns` or `add the plural`. Whitespace is collapsed; at most 300 characters, else `422`. It guides which cards are made and how their sides are written; it cannot change the response format or the language pair. Logged with the scan, never stored with it.
   - `language_pair` (string, required): `<learned>-<translation>`, the language on the page and the language its words are translated into. One of `en-de`, `fr-de`, `ru-de`, `fr-en`, `ru-en`; anything else is `422`.
   - `format` (string, required): must be `tsv`.
 - Transport: HTTPS, except for a service on `localhost`, `127.0.0.1` or `::1` (development). Clients wait up to 200 seconds; the reference service gives the model provider 90 seconds plus 15 seconds per extra page, at most 180 seconds.
@@ -25,7 +26,9 @@ An access code is `wk1-` followed by base64url (no padding) of `<BASE> <token>`,
 
 ### Response
 
-- HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>", "rows_dropped": <int>, "pages": <int>}`. `pages` (sent when more than one page was read) and `rows_dropped` are optional: consumers must ignore unknown fields, and implementations may omit it.
+- HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>", "rows_dropped": <int>, "page_kind": <string|null>, "pages": <int>}`. `pages` (sent when more than one page was read), `rows_dropped` and `page_kind` are optional: consumers must ignore unknown fields, and implementations may omit them.
+- `page_kind` is what the model found the page to be: `word_list_translated` (a word list with translations, copied as printed), `word_list` (a word list without translations: the translations were written by the model), `textbook` (any other page of a course book: the model picked the words needed to understand it), or `null` when unknown.
+- A page that teaches another language than the learned language of `language_pair` is `422` with a `detail` naming the language found (`This page looks like French, but Russian is picked. …`).
 - `tsv` is at most 1 MiB.
 - The first row is a header. Header casing is ignored and a leading BOM is tolerated.
   - `<Translation><TAB><Learned>` with the languages' English names (`German`, `English`, `French`, `Russian`): `German<TAB>English` for `en-de`, `English<TAB>Russian` for `ru-en`. A header naming other languages is rejected by the PC tab. Each following row is `<translation><TAB><word in the learned language>`; cells at most 300 characters.
@@ -39,8 +42,8 @@ The phone cannot reach the PC, so pages travel through the service. All relay en
 | Call | Auth (`Authorization: Bearer …`) | Result |
 |---|---|---|
 | `POST /api/sessions` | install token | `{"session_id", "pc_secret", "phone_secret"}`: a new pairing session. |
-| `POST /api/sessions/{id}/scans` | phone secret | Multipart `image` (1 to 6 pages), `card_type`, `language_pair` as for `/extract` (no `format`). Extracts the pages and stores the TSV as one pending scan. `{"scan_id", "rows", "rows_dropped", "pages"}`. Size, secret and rate limit are checked before the upload is read; `429` also when 50 scans are already pending. |
-| `GET /api/sessions/{id}/scans` | PC secret | `{"scans": [{"id", "tsv", "rows_dropped", "card_type", "language_pair", "pages", "created_at"}], "phone_seen_at"}`: pending scans, oldest first, at most 20. |
+| `POST /api/sessions/{id}/scans` | phone secret | Multipart `image` (1 to 6 pages), `card_type`, `language_pair`, `instructions` as for `/extract` (no `format`). Extracts the pages and stores the TSV as one pending scan. `{"scan_id", "rows", "rows_dropped", "pages", "page_kind"}`. Size, secret and rate limit are checked before the upload is read; `429` also when 50 scans are already pending. |
+| `GET /api/sessions/{id}/scans` | PC secret | `{"scans": [{"id", "tsv", "rows_dropped", "card_type", "language_pair", "pages", "page_kind", "created_at"}], "phone_seen_at"}`: pending scans, oldest first, at most 20. |
 | `DELETE /api/sessions/{id}/scans/{scan_id}` | PC secret | `{"ok": true}`. The PC calls it after storing the scan; the service forgets it. |
 | `GET /api/sessions/{id}/status` | phone secret | `{"pc_seen_at", "install"}`, so the phone can tell whether the PC tab is open. |
 
@@ -52,7 +55,7 @@ The phone cannot reach the PC, so pages travel through the service. All relay en
 
 ## Compatibility
 
-A request without `card_type` is a vocabulary request. `en-de` and `fr-de` mean what they meant before Russian and English translations were added. Scans stored with the removed `qa` card type are refused by the PC tab (`card_type` other than `vocabulary`/`textbook`) and acknowledged so they leave the relay.
+A request without `card_type` is an `auto` request (it used to mean `vocabulary`; the model now recognizes word lists itself). `en-de` and `fr-de` mean what they meant before Russian and English translations were added. Scans stored with the removed `qa` card type are refused by the PC tab (`card_type` other than `auto`/`vocabulary`/`textbook`) and acknowledged so they leave the relay. Scans without `page_kind` are shown without it.
 
 ## Errors
 
