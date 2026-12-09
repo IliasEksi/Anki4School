@@ -4,7 +4,8 @@
 # page photo, without assuming any specific model provider.
 #
 # Usage:
-#   ./smoke.sh <service-url> <bearer-token> <image-file> [<language-pair>] [vocabulary|textbook]
+#   ./smoke.sh <service-url> <bearer-token> <image-file>[,<image-file>...] [<language-pair>] [vocabulary|textbook]
+# Several comma-separated images are sent as consecutive pages of one request.
 # <language-pair> is <learned>-<translation>: en-de (default), fr-de, ru-de, fr-en, ru-en.
 # vocabulary (default) reads a vocabulary list; textbook picks the words a
 # language textbook page teaches.
@@ -13,9 +14,9 @@
 
 set -euo pipefail
 
-URL="${1:?usage: smoke.sh <service-url> <bearer-token> <image-file> [<language-pair>] [vocabulary|textbook]}"
+URL="${1:?usage: smoke.sh <service-url> <bearer-token> <image-file>[,<image-file>...] [<language-pair>] [vocabulary|textbook]}"
 TOKEN="${2:?missing bearer token}"
-IMAGE="${3:?missing image file (jpg/png/webp)}"
+IMAGES="${3:?missing image file (jpg/png/webp)}"
 PAIR="${4:-en-de}"
 CARD_TYPE="${5:-vocabulary}"
 
@@ -25,7 +26,12 @@ BASE="${BASE%/extract}"
 
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 
-[[ -f "$IMAGE" ]] || fail "image file not found: $IMAGE"
+IMAGE_FIELDS=()
+IFS=',' read -ra IMAGE_LIST <<< "$IMAGES"
+for IMAGE in "${IMAGE_LIST[@]}"; do
+  [[ -f "$IMAGE" ]] || fail "image file not found: $IMAGE"
+  IMAGE_FIELDS+=(-F "image=@$IMAGE")
+done
 
 echo "== health"
 HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/health")" || fail "could not reach $BASE/health"
@@ -34,10 +40,10 @@ echo "  ok ($HTTP_CODE)"
 
 CARD_FIELDS=(-F "card_type=$CARD_TYPE" -F "language_pair=$PAIR")
 
-echo "== extract ($PAIR, $CARD_TYPE)"
+echo "== extract ($PAIR, $CARD_TYPE, ${#IMAGE_LIST[@]} page(s))"
 TSV="$(curl -sS -w '\n%{http_code}' -X POST "$BASE/extract" \
   -H "Authorization: Bearer $TOKEN" \
-  -F "image=@$IMAGE" "${CARD_FIELDS[@]}" -F "format=tsv")" || fail "request to /extract failed"
+  "${IMAGE_FIELDS[@]}" "${CARD_FIELDS[@]}" -F "format=tsv")" || fail "request to /extract failed"
 HTTP_CODE="${TSV##*$'\n'}"
 BODY="${TSV%$'\n'*}"
 [[ "$HTTP_CODE" == "200" ]] || fail "/extract returned $HTTP_CODE: $BODY"

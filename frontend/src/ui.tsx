@@ -1,7 +1,7 @@
 // Pieces shared by the PC and phone screens.
-import { useEffect, useRef, useState } from 'react';
-import { Camera, Check, CircleAlert, ImageUp, LoaderCircle, X } from 'lucide-react';
-import { preparePhoto } from './photo';
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type RefObject } from 'react';
+import { Camera, Check, ChevronLeft, ChevronRight, CircleAlert, ImageUp, LoaderCircle, Plus, X } from 'lucide-react';
+import { addPages, MAX_PAGES, movePage, preparePhoto } from './photo';
 import { isCardType, isPair, LANGUAGE_NAMES, LEARNED_LANGUAGES, pairNames, TRANSLATION_LANGUAGES, type CardType, type Learned, type Pair, type Translation } from './cards';
 
 // What can be scanned, per language. A new page kind is a new PAGE_TYPES entry
@@ -93,59 +93,140 @@ export function store(key: string, value: string) {
   try { localStorage.setItem(key, value); } catch { /* private mode: just don't remember */ }
 }
 
-/** The chosen page photo, prepared (oriented, scaled, re-encoded) for upload. */
-export function usePhoto(onError: (text: string) => void) {
-  const [file, setFile] = useState<File | null>(null);
-  const [warning, setWarning] = useState('');
-  const [preparing, setPreparing] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState('');
-  const choice = useRef(0);
-  useEffect(() => {
-    if (!file) { setPreviewUrl(''); return; }
-    const url = URL.createObjectURL(file);
-    setPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
-  async function choose(value?: File) {
-    const current = ++choice.current;
-    setFile(null); setWarning('');
-    if (!value) { setPreparing(false); return; }
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(value.type)) { setPreparing(false); onError('Choose a JPG, PNG or WebP image.'); return; }
-    setPreparing(true);
-    const prepared = await preparePhoto(value);
-    if (current !== choice.current) return; // another photo was chosen meanwhile
-    setFile(prepared.file); setWarning(prepared.warning); setPreparing(false);
+export type PagePhoto = { id: string; file: File; warning: string; previewUrl: string };
+
+/** The chosen page photos, in reading order, each prepared (oriented, scaled,
+ *  re-encoded) for upload. They are sent together and read as one document. */
+export function usePhotos(onError: (text: string) => void) {
+  const [pages, setPages] = useState<PagePhoto[]>([]);
+  const [preparing, setPreparing] = useState(0);
+  // Bumped by clear(), so photos still being prepared are dropped.
+  const generation = useRef(0);
+  const urls = useRef(new Set<string>());
+  useEffect(() => () => { for (const url of urls.current) URL.revokeObjectURL(url); }, []);
+
+  function release(page: PagePhoto) { URL.revokeObjectURL(page.previewUrl); urls.current.delete(page.previewUrl); }
+
+  async function prepare(files: File[]): Promise<PagePhoto[]> {
+    const usable = files.filter((file) => ['image/jpeg', 'image/png', 'image/webp'].includes(file.type));
+    if (usable.length < files.length) onError('Choose JPG, PNG or WebP images.');
+    return Promise.all(usable.map(async (file) => {
+      const prepared = await preparePhoto(file);
+      const previewUrl = URL.createObjectURL(prepared.file);
+      urls.current.add(previewUrl);
+      return { id: crypto.randomUUID(), file: prepared.file, warning: prepared.warning, previewUrl };
+    }));
   }
-  return { file, warning, preparing, previewUrl, choose };
+
+  /** Adds pages at the end, or replaces the page `replaceId` with the first file (Retake). */
+  async function add(files: File[], replaceId?: string) {
+    if (!files.length) return;
+    const current = generation.current;
+    if (!replaceId && pages.length + files.length > MAX_PAGES) files = files.slice(0, Math.max(0, MAX_PAGES - pages.length));
+    if (!files.length) { onError(`At most ${MAX_PAGES} pages can be read together. Send these first.`); return; }
+    setPreparing((count) => count + files.length);
+    try {
+      const prepared = await prepare(replaceId ? files.slice(0, 1) : files);
+      if (current !== generation.current) { prepared.forEach(release); return; }
+      setPages((list) => {
+        if (replaceId) {
+          const old = list.find((page) => page.id === replaceId);
+          if (!old || !prepared[0]) return addPages(list, prepared).pages;
+          release(old);
+          return list.map((page) => page.id === replaceId ? prepared[0] : page);
+        }
+        const result = addPages(list, prepared);
+        prepared.slice(prepared.length - result.skipped).forEach(release);
+        if (result.skipped) onError(`At most ${MAX_PAGES} pages can be read together. Send these first.`);
+        return result.pages;
+      });
+    } finally {
+      setPreparing((count) => count - files.length);
+    }
+  }
+
+  function remove(id: string) {
+    setPages((list) => { const page = list.find((item) => item.id === id); if (page) release(page); return list.filter((item) => item.id !== id); });
+  }
+
+  function move(id: string, delta: -1 | 1) { setPages((list) => movePage(list, id, delta)); }
+
+  function clear() {
+    generation.current++;
+    setPages((list) => { list.forEach(release); return []; });
+  }
+
+  return { pages, files: pages.map((page) => page.file), preparing: preparing > 0, add, remove, move, clear };
 }
 
-export function PhotoPicker({ photo, busy, onPhone }: { photo: ReturnType<typeof usePhoto>; busy: boolean; onPhone: boolean }) {
+export function PhotoPicker({ photos, busy, onPhone }: { photos: ReturnType<typeof usePhotos>; busy: boolean; onPhone: boolean }) {
   const cameraInput = useRef<HTMLInputElement>(null);
   const galleryInput = useRef<HTMLInputElement>(null);
+  const replacing = useRef<string | undefined>(undefined);
   const primary = onPhone ? cameraInput : galleryInput;
+  const { pages } = photos;
+  const full = pages.length >= MAX_PAGES;
+
+  function pick(input: RefObject<HTMLInputElement | null>, replaceId?: string) {
+    replacing.current = replaceId;
+    input.current?.click();
+  }
+  function onFiles(event: ChangeEvent<HTMLInputElement>) {
+    const files = [...(event.target.files ?? [])];
+    event.target.value = '';
+    void photos.add(files, replacing.current);
+    replacing.current = undefined;
+  }
+  function onDrop(event: DragEvent) {
+    event.preventDefault();
+    if (!busy) void photos.add([...event.dataTransfer.files]);
+  }
+
+  const inputs = <>
+    <input ref={cameraInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={onFiles}/>
+    <input ref={galleryInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={onFiles}/>
+  </>;
+
+  if (!pages.length && !photos.preparing) {
+    return <>
+      {inputs}
+      <div className="photo-empty" onDragOver={(event) => event.preventDefault()} onDrop={onDrop}>
+        <button className={`photo ${onPhone ? '' : 'photo-compact'}`} onClick={() => pick(primary)}>
+          {onPhone ? <Camera size={32}/> : <ImageUp size={28}/>}
+          <b>{onPhone ? 'Photograph a page' : 'Choose page photos'}</b>
+          <span>{onPhone ? 'Hold the phone straight over the page, fill the screen with it, in good light. You can add more pages next.' : `or drop images here (up to ${MAX_PAGES} pages, in reading order)`}</span>
+        </button>
+        {onPhone && <button className="link-button" onClick={() => pick(galleryInput)}><ImageUp size={16}/> Choose from gallery</button>}
+      </div>
+    </>;
+  }
+
   return <>
-    <input ref={cameraInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => { void photo.choose(event.target.files?.[0]); event.target.value = ''; }}/>
-    <input ref={galleryInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => { void photo.choose(event.target.files?.[0]); event.target.value = ''; }}/>
-    {photo.preparing
-      ? <div className="photo photo-preparing" role="status"><LoaderCircle size={28} className="spin"/><span>Preparing the photo…</span></div>
-      : photo.previewUrl
-      ? <div className="photo photo-selected">
-          <img src={photo.previewUrl} alt="Selected page"/>
-          <button className="photo-remove" onClick={() => void photo.choose()} disabled={busy} aria-label="Remove photo"><X size={18}/></button>
-        </div>
-      : <div className="photo-empty" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); void photo.choose(event.dataTransfer.files[0]); }}>
-          <button className={`photo ${onPhone ? '' : 'photo-compact'}`} onClick={() => primary.current?.click()}>
-            {onPhone ? <Camera size={32}/> : <ImageUp size={28}/>}
-            <b>{onPhone ? 'Photograph a page' : 'Choose a page photo'}</b>
-            <span>{onPhone ? 'Hold the phone straight over the page, fill the screen with it, in good light' : 'or drop an image here'}</span>
-          </button>
-          {onPhone && <button className="link-button" onClick={() => galleryInput.current?.click()}><ImageUp size={16}/> Choose from gallery</button>}
+    {inputs}
+    <ol className="pages" aria-label="Pages to send, in reading order" onDragOver={(event) => event.preventDefault()} onDrop={onDrop}>
+      {pages.map((page, index) => <li key={page.id} className="page">
+        <img src={page.previewUrl} alt={`Page ${index + 1}`}/>
+        <span className="page-number">{index + 1}</span>
+        <button className="photo-remove" onClick={() => photos.remove(page.id)} disabled={busy} aria-label={`Remove page ${index + 1}`}><X size={16}/></button>
+        {pages.length > 1 && <div className="page-move">
+          <button onClick={() => photos.move(page.id, -1)} disabled={busy || index === 0} aria-label={`Move page ${index + 1} earlier`}><ChevronLeft size={16}/></button>
+          <button onClick={() => photos.move(page.id, 1)} disabled={busy || index === pages.length - 1} aria-label={`Move page ${index + 1} later`}><ChevronRight size={16}/></button>
         </div>}
-    {photo.file && photo.warning && <div className="alert alert-warning photo-warning" role="status">
+        {page.warning && <div className="page-warning" title={page.warning}>
+          <CircleAlert size={14}/>
+          <button className="link-button" onClick={() => pick(primary, page.id)} disabled={busy}>{onPhone ? 'Retake' : 'Replace'}</button>
+        </div>}
+      </li>)}
+      {photos.preparing && <li className="page page-preparing" role="status"><LoaderCircle size={24} className="spin"/><span>Preparing…</span></li>}
+      {!full && !photos.preparing && <li className="page page-add">
+        <button onClick={() => pick(primary)} disabled={busy}>{onPhone ? <Camera size={24}/> : <Plus size={24}/>}<span>Add page</span></button>
+        {onPhone && <button className="link-button" onClick={() => pick(galleryInput)} disabled={busy}>Gallery</button>}
+      </li>}
+    </ol>
+    {pages.filter((page) => page.warning).map((page) => <div key={page.id} className="alert alert-warning photo-warning" role="status">
       <CircleAlert size={16}/>
-      <span>{photo.warning}</span>
-      <button className="link-button" onClick={() => primary.current?.click()} disabled={busy}>{onPhone ? 'Retake' : 'Choose another'}</button>
-    </div>}
+      <span>Page {pages.indexOf(page) + 1}: {page.warning}</span>
+    </div>)}
   </>;
 }
 

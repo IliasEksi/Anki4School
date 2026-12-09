@@ -80,3 +80,22 @@ export async function preparePhoto(input: File): Promise<PreparedPhoto> {
     bitmap.close();
   }
 }
+
+// Several consecutive pages go up in one request and are read together.
+export const MAX_PAGES = 6;
+
+/** Appends pages up to MAX_PAGES; returns the new list and how many did not fit. */
+export function addPages<T>(pages: T[], added: T[], max = MAX_PAGES): { pages: T[]; skipped: number } {
+  const room = Math.max(0, max - pages.length);
+  return { pages: [...pages, ...added.slice(0, room)], skipped: Math.max(0, added.length - room) };
+}
+
+/** Moves the page with this id one place earlier (-1) or later (+1); unchanged at either end. */
+export function movePage<T extends { id: string }>(pages: T[], id: string, delta: -1 | 1): T[] {
+  const from = pages.findIndex((page) => page.id === id);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= pages.length) return pages;
+  const next = [...pages];
+  [next[from], next[to]] = [next[to], next[from]];
+  return next;
+}

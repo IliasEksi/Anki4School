@@ -38,7 +38,8 @@ def test_health_needs_no_auth(client):
 def test_extract_returns_sanitized_tsv(client, monkeypatch):
     seen = {}
 
-    def fake_provider(image, content_type, prompt, schema):
+    def fake_provider(images, prompt, schema):
+        [(image, content_type)] = images
         seen.update(image=image, content_type=content_type, prompt=prompt, schema=schema)
         return '{"cards": [{"german": "der Baum", "english": "the tree"}, {"german": "der Hund", "english": "the dog"}]}'
 
@@ -58,7 +59,7 @@ def test_extract_returns_sanitized_tsv(client, monkeypatch):
 def test_extract_textbook_page_for_russian_into_english(client, monkeypatch):
     seen = {}
 
-    def fake_provider(image, content_type, prompt, schema):
+    def fake_provider(images, prompt, schema):
         seen.update(prompt=prompt, schema=schema)
         cards = [
             # A line break inside a JSON value becomes a space, not a broken row.
@@ -315,7 +316,7 @@ def test_openai_provider_calls_compatible_endpoint(monkeypatch):
 
     _openai_setup(monkeypatch)
     monkeypatch.setattr(service.httpx, "post", fake_post)
-    tsv, dropped = service.sanitize_tsv(service.call_provider(b"image bytes", "image/png", "the prompt"), ("German", "English"))
+    tsv, dropped = service.sanitize_tsv(service.call_provider([(b"image bytes", "image/png")], "the prompt"), ("German", "English"))
     assert tsv == "German\tEnglish\nder Baum\tthe tree\n"
     assert dropped == 0
     assert captured["url"] == "https://dashscope.example/compatible-mode/v1/chat/completions"
@@ -338,7 +339,7 @@ def test_openai_provider_maps_provider_errors(monkeypatch):
 
     monkeypatch.setattr(service.httpx, "post", lambda url, **kwargs: FakeResponse())
     try:
-        service.call_provider(b"image bytes", "image/png", "en-de")
+        service.call_provider([(b"image bytes", "image/png")], "en-de")
         raise AssertionError("expected HTTPException")
     except service.HTTPException as exc:
         assert exc.status_code == 502
@@ -347,7 +348,7 @@ def test_openai_provider_maps_provider_errors(monkeypatch):
 def test_openai_provider_requires_base_url_and_key(monkeypatch):
     _openai_setup(monkeypatch, MODEL_BASE_URL="", MODEL_API_KEY="")
     try:
-        service.call_provider(b"image bytes", "image/png", "en-de")
+        service.call_provider([(b"image bytes", "image/png")], "en-de")
         raise AssertionError("expected HTTPException")
     except service.HTTPException as exc:
         assert exc.status_code == 503
@@ -357,8 +358,52 @@ def test_openai_provider_requires_base_url_and_key(monkeypatch):
 def test_unknown_provider_is_rejected_with_hint(monkeypatch):
     _openai_setup(monkeypatch, MODEL_PROVIDER="qwen")
     try:
-        service.call_provider(b"image bytes", "image/png", "en-de")
+        service.call_provider([(b"image bytes", "image/png")], "en-de")
         raise AssertionError("expected HTTPException")
     except service.HTTPException as exc:
         assert exc.status_code == 503
         assert "'vertex', 'gemini', or 'openai'" in exc.detail
+
+
+def test_extract_reads_several_pages_in_one_call(client, monkeypatch):
+    seen = {}
+
+    def fake_provider(images, prompt, schema):
+        seen.update(images=images, prompt=prompt)
+        return '{"cards": [{"german": "der Baum", "english": "the tree"}]}'
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    files = [("image", (f"page{n}.png", f"page {n}".encode(), "image/png")) for n in range(1, 4)]
+    response = post_scan(client, files=files)
+    assert response.status_code == 200
+    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\n", "rows_dropped": 0, "pages": 3}
+    assert [data for data, _ in seen["images"]] == [b"page 1", b"page 2", b"page 3"]
+    assert seen["prompt"] == service.build_prompt("vocabulary", "en-de", 3)
+    assert "3 consecutive pages" in seen["prompt"]
+    assert "consecutive pages" not in service.build_prompt("vocabulary", "en-de")
+
+
+def test_extract_limits_pages_and_sizes(client, monkeypatch):
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
+    too_many = [("image", PNG)] * (service.MAX_PAGES + 1)
+    assert post_scan(client, files=too_many).status_code == 422
+    one_too_big = [("image", PNG), ("image", ("big.png", b"x" * (service.MAX_IMAGE_BYTES + 1), "image/png"))]
+    assert post_scan(client, files=one_too_big).status_code == 413
+    response = client.post(
+        "/extract",
+        content=b"x",
+        headers={"Authorization": "Bearer test-key", "Content-Length": str(service.MAX_BODY_BYTES + 1), "Content-Type": "multipart/form-data; boundary=x"},
+    )
+    assert response.status_code == 413
+
+
+def test_each_page_counts_against_the_rate_limit(client, monkeypatch):
+    monkeypatch.setattr(service, "RATE_LIMIT_PER_MINUTE", 2)
+    monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\n")
+    assert post_scan(client, files=[("image", PNG)] * 3).status_code == 429
+
+
+def test_provider_timeout_grows_with_pages():
+    assert service.provider_timeout_ms(1) == service.PROVIDER_TIMEOUT_MS
+    assert service.provider_timeout_ms(3) == service.PROVIDER_TIMEOUT_MS + 2 * service.EXTRA_PAGE_TIMEOUT_MS
+    assert service.provider_timeout_ms(100) == service.MAX_PROVIDER_TIMEOUT_MS

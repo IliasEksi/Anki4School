@@ -94,28 +94,29 @@ export async function ackScan(session: Session, scanId: string): Promise<void> {
   await call(`/api/sessions/${session.session_id}/scans/${scanId}`, { method: 'DELETE' }, session.pc_secret);
 }
 
-function scanForm(file: File, cardType: CardType, pair: Pair) {
+/** One upload of consecutive pages, in reading order; the model reads them together. */
+export function scanForm(files: File[], cardType: CardType, pair: Pair) {
   const form = new FormData();
-  form.append('image', file);
+  for (const file of files) form.append('image', file);
   form.append('card_type', cardType);
   form.append('language_pair', pair);
   return form;
 }
 
-// The service gives the model 90 s; leave room for the upload.
-const EXTRACT_TIMEOUT_MS = 110_000;
+// The service gives the model 90 s, plus 15 s per extra page up to 180 s; leave room for the upload.
+const EXTRACT_TIMEOUT_MS = 200_000;
 
 /** A page photographed or chosen on the PC itself: no relay needed. */
-export async function extractOnPc(token: string, file: File, cardType: CardType, pair: Pair): Promise<Scan> {
-  const form = scanForm(file, cardType, pair);
+export async function extractOnPc(token: string, files: File[], cardType: CardType, pair: Pair): Promise<Scan> {
+  const form = scanForm(files, cardType, pair);
   form.append('format', 'tsv');
   const answer = await (await call('/extract', { method: 'POST', body: form }, token, EXTRACT_TIMEOUT_MS)).json();
   if (typeof answer.tsv !== 'string') throw new CloudError('The extraction service returned an invalid response.');
-  return { id: crypto.randomUUID().replace(/-/g, ''), tsv: answer.tsv, card_type: cardType, language_pair: pair, rows_dropped: answer.rows_dropped ?? 0, created_at: new Date().toISOString() };
+  return { id: crypto.randomUUID().replace(/-/g, ''), tsv: answer.tsv, card_type: cardType, language_pair: pair, rows_dropped: answer.rows_dropped ?? 0, pages: files.length, created_at: new Date().toISOString() };
 }
 
-export async function uploadScan(pairing: PhonePairing, file: File, cardType: CardType, pair: Pair): Promise<{ scan_id: string; rows: number }> {
-  return (await call(`/api/sessions/${pairing.session_id}/scans`, { method: 'POST', body: scanForm(file, cardType, pair) }, pairing.phone_secret, EXTRACT_TIMEOUT_MS)).json();
+export async function uploadScan(pairing: PhonePairing, files: File[], cardType: CardType, pair: Pair): Promise<{ scan_id: string; rows: number }> {
+  return (await call(`/api/sessions/${pairing.session_id}/scans`, { method: 'POST', body: scanForm(files, cardType, pair) }, pairing.phone_secret, EXTRACT_TIMEOUT_MS)).json();
 }
 
 export async function sessionStatus(pairing: PhonePairing): Promise<{ pc_seen_at: string | null; install: string }> {

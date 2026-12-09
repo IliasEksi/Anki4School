@@ -16,16 +16,16 @@ An access code is `wk1-` followed by base64url (no padding) of `<BASE> <token>`,
 - `POST {BASE}/extract`
 - Header: `Authorization: Bearer <token>`, the install's token. Requests without a valid token get `401`.
 - Fields:
-  - `image` (file, required): the page photo. Content type `image/jpeg`, `image/png`, or `image/webp`; at most 12 MiB.
+  - `image` (file, required, repeatable): the page photo. Send the field 1 to 6 times for consecutive pages, in reading order: the service reads them together as one document (an entry that continues across a page break becomes one card, no card is repeated) and answers with one TSV. Content type `image/jpeg`, `image/png`, or `image/webp`; each at most 12 MiB. `422` for more than 6 images.
   - `card_type` (string, optional): what is on the page. `vocabulary` (the default when the field is absent): a vocabulary list, copied as printed. `textbook`: any page of a textbook for the learned language; the service picks the vocabulary the page teaches, in dictionary form, and translates it where the page doesn't. Both produce the same word cards. Any other value (including the removed `qa`) is `422`.
   - `language_pair` (string, required): `<learned>-<translation>`, the language on the page and the language its words are translated into. One of `en-de`, `fr-de`, `ru-de`, `fr-en`, `ru-en`; anything else is `422`.
   - `format` (string, required): must be `tsv`.
-- Transport: HTTPS, except for a service on `localhost`, `127.0.0.1` or `::1` (development). Clients wait up to 110 seconds; the reference service gives the model provider 90 seconds.
-- The body size (declared `Content-Length` at most 13 MiB), the token and the per-install rate limit (`429`) are checked before the upload is read.
+- Transport: HTTPS, except for a service on `localhost`, `127.0.0.1` or `::1` (development). Clients wait up to 200 seconds; the reference service gives the model provider 90 seconds plus 15 seconds per extra page, at most 180 seconds.
+- The body size (declared `Content-Length` at most 30 MiB for all pages together), the token and the per-install rate limit (`429`) are checked before the upload is read. Every page counts as one request against the rate limit; the extra pages are counted once the upload is read.
 
 ### Response
 
-- HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>", "rows_dropped": <int>}`. `rows_dropped` is optional: consumers must ignore unknown fields, and implementations may omit it.
+- HTTP `200` with a JSON object: `{"tsv": "<UTF-8 TSV string>", "rows_dropped": <int>, "pages": <int>}`. `pages` (sent when more than one page was read) and `rows_dropped` are optional: consumers must ignore unknown fields, and implementations may omit it.
 - `tsv` is at most 1 MiB.
 - The first row is a header. Header casing is ignored and a leading BOM is tolerated.
   - `<Translation><TAB><Learned>` with the languages' English names (`German`, `English`, `French`, `Russian`): `German<TAB>English` for `en-de`, `English<TAB>Russian` for `ru-en`. A header naming other languages is rejected by the PC tab. Each following row is `<translation><TAB><word in the learned language>`; cells at most 300 characters.
@@ -39,8 +39,8 @@ The phone cannot reach the PC, so pages travel through the service. All relay en
 | Call | Auth (`Authorization: Bearer …`) | Result |
 |---|---|---|
 | `POST /api/sessions` | install token | `{"session_id", "pc_secret", "phone_secret"}`: a new pairing session. |
-| `POST /api/sessions/{id}/scans` | phone secret | Multipart `image`, `card_type`, `language_pair` as for `/extract` (no `format`). Extracts the page and stores the TSV as a pending scan. `{"scan_id", "rows", "rows_dropped"}`. Size, secret and rate limit are checked before the upload is read; `429` also when 50 scans are already pending. |
-| `GET /api/sessions/{id}/scans` | PC secret | `{"scans": [{"id", "tsv", "rows_dropped", "card_type", "language_pair", "created_at"}], "phone_seen_at"}`: pending scans, oldest first, at most 20. |
+| `POST /api/sessions/{id}/scans` | phone secret | Multipart `image` (1 to 6 pages), `card_type`, `language_pair` as for `/extract` (no `format`). Extracts the pages and stores the TSV as one pending scan. `{"scan_id", "rows", "rows_dropped", "pages"}`. Size, secret and rate limit are checked before the upload is read; `429` also when 50 scans are already pending. |
+| `GET /api/sessions/{id}/scans` | PC secret | `{"scans": [{"id", "tsv", "rows_dropped", "card_type", "language_pair", "pages", "created_at"}], "phone_seen_at"}`: pending scans, oldest first, at most 20. |
 | `DELETE /api/sessions/{id}/scans/{scan_id}` | PC secret | `{"ok": true}`. The PC calls it after storing the scan; the service forgets it. |
 | `GET /api/sessions/{id}/status` | phone secret | `{"pc_seen_at", "install"}`, so the phone can tell whether the PC tab is open. |
 
