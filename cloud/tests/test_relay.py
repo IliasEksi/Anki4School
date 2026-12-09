@@ -257,3 +257,17 @@ def test_website_serves_the_app_for_client_routes(client, site):
     assert client.get("/health").json() == {"status": "ok"}
     assert "nope" not in client.get("/../secret.txt").text
     assert "nope" not in client.get("/%2e%2e/secret.txt").text
+
+
+def test_multi_page_scan_keeps_its_page_count(client):
+    session = pair(client)
+    response = client.post(
+        f"/api/sessions/{session['session_id']}/scans",
+        data={"card_type": "vocabulary", "language_pair": "en-de"},
+        files=[("image", PNG), ("image", PNG)],
+        headers=bearer(session["phone_secret"]),
+    )
+    assert response.status_code == 200 and response.json()["pages"] == 2
+    assert inbox(client, session).json()["scans"][0]["pages"] == 2
+    upload(client, session)
+    assert [scan["pages"] for scan in inbox(client, session).json()["scans"]] == [2, 1]

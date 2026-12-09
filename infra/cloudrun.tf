@@ -10,7 +10,7 @@ resource "google_cloud_run_v2_service" "extraction" {
   template {
     service_account = google_service_account.run.email
 
-    timeout = "120s"
+    timeout = "240s"
 
     # Extractions hold a worker for several seconds of model latency, while the
     # PC tab's inbox polls are short. Polls run on the event loop; extractions
