@@ -35,6 +35,10 @@ export function setAnkiApiKey(key: string) {
 type AnkiFetchInit = RequestInit & { targetAddressSpace?: 'loopback' | 'local' | 'private' | 'public' };
 
 async function post(body: Record<string, unknown>, timeoutMs: number): Promise<{ result?: unknown; error?: unknown }> {
+  // Every path to Anki goes through here (deck polls, duplicate rechecks, adds),
+  // so gate here: without loopback access Chrome only logs blocked requests.
+  const access = await loopbackAccessState();
+  if (access === 'prompt' || access === 'denied') throw new AnkiError(UNREACHABLE, true);
   let response: Response;
   try {
     // A text/plain body keeps this a "simple" request: no CORS preflight.

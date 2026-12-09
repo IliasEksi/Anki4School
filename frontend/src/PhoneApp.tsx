@@ -91,7 +91,7 @@ export default function PhoneApp() {
             <LanguagePicker selection={selection} onChange={choose} disabled={busy}/>
             <PhotoPicker photos={photos} busy={busy} onPhone/>
             {photos.files.length > 0 && <label className="check-row">
-              <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
+              <input name="consent" type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
               <span><b>Send {photos.files.length === 1 ? 'this photo' : `these ${photos.files.length} photos`} to {window.location.host}</b><small>Used once to read the {photos.files.length === 1 ? 'page' : 'pages'}, then discarded. Only the cards are kept until the PC collects them.</small></span>
             </label>}
             <Banner error={error} notice={notice} onClose={() => { setError(''); setNotice(''); }}/>

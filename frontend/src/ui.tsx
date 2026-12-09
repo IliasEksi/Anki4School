@@ -65,7 +65,7 @@ export function LanguagePicker({ selection, onChange, disabled }: { selection: S
     </div>
     <label className="translate-into">
       Translate into
-      <select value={selection.translation} onChange={(event) => onChange({ translation: event.target.value as Translation })} disabled={disabled}>
+      <select name="translation" value={selection.translation} onChange={(event) => onChange({ translation: event.target.value as Translation })} disabled={disabled}>
         {TRANSLATION_LANGUAGES.filter((code) => code !== selection.learned).map((code) => <option key={code} value={code}>{LANGUAGE_NAMES[code]}</option>)}
       </select>
     </label>
@@ -183,8 +183,8 @@ export function PhotoPicker({ photos, busy, onPhone }: { photos: ReturnType<type
   }
 
   const inputs = <>
-    <input ref={cameraInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={onFiles}/>
-    <input ref={galleryInput} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={onFiles}/>
+    <input ref={cameraInput} name="camera-photo" aria-label="Take a photo" className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={onFiles}/>
+    <input ref={galleryInput} name="gallery-photos" aria-label="Choose photos" className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={onFiles}/>
   </>;
 
   if (!pages.length && !photos.preparing) {

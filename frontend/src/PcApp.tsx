@@ -135,7 +135,7 @@ function AnkiHelp({ anki, onRetry, onKey, onAllow }: { anki: AnkiState; onRetry:
     return <div className="panel anki-help">
       <div className="alert alert-warning"><KeyRound size={16}/><span>{anki.error || 'AnkiConnect is protected with an API key. Enter it to continue.'}</span></div>
       <div className="inline-form">
-        <input type="password" autoComplete="off" spellCheck={false} value={key} placeholder="AnkiConnect API key" onChange={(event) => setKey(event.target.value)}/>
+        <input name="anki-api-key" aria-label="AnkiConnect API key" type="password" autoComplete="off" spellCheck={false} value={key} placeholder="AnkiConnect API key" onChange={(event) => setKey(event.target.value)}/>
         <button className="button-secondary" onClick={() => { onKey(key.trim()); setKey(''); }} disabled={!key.trim()}>Save</button>
       </div>
     </div>;
@@ -504,14 +504,14 @@ export default function PcApp() {
   function deckPicker(value: string, onChange: (name: string) => void, forBatch = false) {
     return createDeckMode
       ? <div className="inline-form">
-          <input autoFocus value={newDeck} onChange={(event) => setNewDeck(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void createDeck(forBatch); if (event.key === 'Escape') setCreateDeckMode(false); }} placeholder="New deck name" maxLength={100} aria-label="New deck name"/>
+          <input name="new-deck" autoFocus value={newDeck} onChange={(event) => setNewDeck(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void createDeck(forBatch); if (event.key === 'Escape') setCreateDeckMode(false); }} placeholder="New deck name" maxLength={100} aria-label="New deck name"/>
           <button className="button-secondary" onClick={() => void createDeck(forBatch)} disabled={busy || !newDeck.trim()}>Create</button>
           <button className="icon-button" aria-label="Cancel new deck" onClick={() => setCreateDeckMode(false)}><X size={20}/></button>
         </div>
       : <div className="inline-form">
           <div className="select">
             <BookOpen size={18}/>
-            <select value={value} onChange={(event) => onChange(event.target.value)} disabled={!decks.length || busy || adding} aria-label="Anki deck">
+            <select name="deck" value={value} onChange={(event) => onChange(event.target.value)} disabled={!decks.length || busy || adding} aria-label="Anki deck">
               <option value="">{decks.length ? 'Choose a deck' : 'No decks found'}</option>
               {decks.map((deck) => <option key={deck.id} value={deck.name}>{deck.name}</option>)}
             </select>
@@ -566,7 +566,7 @@ export default function PcApp() {
           <LanguagePicker selection={selection} onChange={choose} disabled={busy}/>
           <PhotoPicker photos={photos} busy={busy} onPhone={false}/>
           {photos.files.length > 0 && <label className="check-row">
-            <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
+            <input name="consent" type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
             <span><b>Send {photos.files.length === 1 ? 'this photo' : `these ${photos.files.length} photos`} to {window.location.host}</b><small>Used once to read the {photos.files.length === 1 ? 'page' : 'pages'}, then discarded.</small></span>
           </label>}
           <button className="button-primary" onClick={() => void scanOnPc()} disabled={!photos.files.length || photos.preparing || !consent || busy}>
@@ -619,11 +619,11 @@ export default function PcApp() {
               const tag = entry.state === 'added' ? 'Added' : entry.state === 'failed' ? 'Not added' : entry.duplicate ? 'In deck' : '';
               return <li key={entry.id} className={`word ${locked ? 'is-locked' : ''} ${entry.state === 'added' ? 'is-added' : ''} ${entry.state === 'failed' ? 'is-failed' : ''}`}>
                 <label className="word-check" title={entry.duplicate ? 'Already in this deck; not added' : `Include this ${noun}`}>
-                  <input type="checkbox" checked={includeIds.includes(entry.id)} disabled={locked} onChange={() => toggleEntry(entry)} aria-label={`Include ${entry.word}`}/>
+                  <input name={`include-${entry.id}`} type="checkbox" checked={includeIds.includes(entry.id)} disabled={locked} onChange={() => toggleEntry(entry)} aria-label={`Include ${entry.word}`}/>
                   <span className="checkmark">{entry.state === 'added' ? <Check size={16}/> : includeIds.includes(entry.id) && <Check size={16}/>}</span>
                 </label>
                 <div className="word-terms">
-                  {fields.map(([field, label]) => <input key={field} value={entry[field]} readOnly={entry.state !== 'pending'} onBlur={() => void saveEdit(entry)} aria-label={label} placeholder={label} maxLength={MAX_CELL_CHARS} onChange={(event) => updateEntry(entry.id, field, event.target.value)}/>)}
+                  {fields.map(([field, label]) => <input key={field} name={`${field}-${entry.id}`} value={entry[field]} readOnly={entry.state !== 'pending'} onBlur={() => void saveEdit(entry)} aria-label={label} placeholder={label} maxLength={MAX_CELL_CHARS} onChange={(event) => updateEntry(entry.id, field, event.target.value)}/>)}
                 </div>
                 {tag && <span className="word-tag">{tag}</span>}
               </li>;
