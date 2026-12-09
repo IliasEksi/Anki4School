@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type Ref
 import { Camera, Check, ChevronLeft, ChevronRight, CircleAlert, ImageUp, LoaderCircle, Plus, X } from 'lucide-react';
 import { addPages, MAX_PAGES, movePage, preparePhoto } from './photo';
 import { isCardType, isPair, LANGUAGE_NAMES, LEARNED_LANGUAGES, pairNames, TRANSLATION_LANGUAGES, type CardType, type Learned, type Pair, type Translation } from './cards';
+import { CloudError } from './cloud';
 
 // What can be scanned, per language. A new page kind is a new PAGE_TYPES entry
 // listed under the languages that support it.
@@ -82,7 +83,10 @@ export function pageLabel(batch: { card_type: string; language_pair: string }): 
 export const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
 export function message(error: unknown) {
-  return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
+  if (!(error instanceof Error)) return 'Something went wrong. Please try again.';
+  // A server-side failure carries the id of its log record (cloud/logs.sh <ref>).
+  const ref = error instanceof CloudError && error.status >= 500 && error.requestId ? ` (Ref: ${error.requestId})` : '';
+  return error.message + ref;
 }
 
 export function stored(key: string) {

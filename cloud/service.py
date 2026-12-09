@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import contextvars
+import hashlib
 import hmac
 import json
 import logging
@@ -8,6 +10,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -18,8 +21,37 @@ from starlette.concurrency import run_in_threadpool
 
 import relay
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+
+class JsonLogFormatter(logging.Formatter):
+    """One JSON object per line: Cloud Run turns it into a structured
+    jsonPayload (severity, message, plus any extra={"fields": {...}})."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {"severity": record.levelname, "logger": record.name, "message": record.getMessage()}
+        entry.update(getattr(record, "fields", {}))
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry, ensure_ascii=False, default=str)
+
+
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(JsonLogFormatter())
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 logger = logging.getLogger("wortkarten.extraction")
+
+# The extraction record being filled for the current request (see run_extraction).
+# A context variable, so the provider and parsing code can add to it without
+# passing it through every call.
+_extraction_record: contextvars.ContextVar[dict | None] = contextvars.ContextVar("extraction_record", default=None)
+ANSWER_LOG_CHARS = 4000
+
+
+def note(**fields) -> None:
+    """Adds fields to the current extraction record, if there is one."""
+    record = _extraction_record.get()
+    if record is not None:
+        record.update(fields)
 
 # Per-install bearer tokens, one "<install-name> <token>" per line. Mounted from
 # Secret Manager on Cloud Run and re-read every TOKEN_CACHE_SECONDS, so installs
@@ -313,6 +345,8 @@ def build_prompt(card_type: str, language_pair: str, pages: int = 1) -> str:
         f'{{"cards": [{{"{first}": "...", "{second}": "..."}}, ...]}}\n'
         f'"{second}" always holds the {learned_name} side and "{first}" the {translation_name} side, whatever '
         "order the page prints them in.\n"
+        "Leave out list numbers, digits and symbols printed in front of an entry: a list line \"0 ноль\" or "
+        "\"+ плюс\" is the word alone.\n"
         "List the cards in the reading order of the page. Every value must be non-empty, "
         f"on one line, and at most {MAX_CELL_CHARS} characters. "
         'If the page has nothing to extract, return {"cards": []}.\n'
@@ -329,7 +363,9 @@ def build_prompt(card_type: str, language_pair: str, pages: int = 1) -> str:
             "drill, and the key content words of a dialogue or reading text that a learner at this book's level "
             "is meant to learn. Make one card for each of them.\n"
             "- Skip very basic words a learner at this level already knows, names of people and places, numbers, "
-            "and the book's instructions and headings.\n"
+            "and the book's instructions and headings. But when the page is itself a word list or vocabulary box "
+            "(for example a list with blank lines for the learner to write the translations), every listed entry "
+            "is vocabulary to learn, countries and numbers included: make a card for each one.\n"
             f"- Write the {learned_name} side in its dictionary form, the stem a learner memorizes, not the "
             "inflected form used in the text, with what belongs to it (article or gender, irregular forms). Keep a "
             "fixed expression or collocation (for example a greeting or a verb with its preposition) as one card.\n"
@@ -347,7 +383,9 @@ def build_prompt(card_type: str, language_pair: str, pages: int = 1) -> str:
         + "Rules:\n"
         f"- Many books print the {learned_name} word first and its translation second.\n"
         "- Copy each word exactly as printed: spelling, accents, special letters and capitalization. Do not "
-        "correct or complete anything yourself. If an entry has no translation on the page, skip it.\n"
+        f"correct or complete the {learned_name} side yourself.\n"
+        "- If an entry has no translation on the page (for example a list with blank lines for the learner to "
+        f"write it in), give the {translation_name} translation yourself, short like in a dictionary.\n"
         f"- If the page prints the translations in another language than {translation_name}, translate the "
         f"word into {translation_name} yourself, short like in a dictionary.\n"
         "- Keep what belongs to the word: articles and plural endings (der Hund, -e), gender markers (m./f.), "
@@ -405,6 +443,7 @@ def gemini_config(schema: dict | None, timeout_ms: int | None = None):
 def call_provider(images: list[tuple[bytes, str]], prompt: str, schema: dict | None = None) -> str:
     """images: (bytes, content type) per page, in reading order."""
     provider = resolve_provider()
+    note(provider=provider)
     timeout_ms = provider_timeout_ms(len(images))
     if provider == "openai":
         return call_openai_compatible(images, prompt, timeout_ms)
@@ -418,12 +457,38 @@ def call_provider(images: list[tuple[bytes, str]], prompt: str, schema: dict | N
             config=gemini_config(schema, timeout_ms),
         )
     except Exception as exc:
-        logger.warning("provider call failed: %r", exc)
+        note(outcome="timeout" if "DEADLINE" in repr(exc).upper() or "timed out" in repr(exc).lower() else "provider_error", provider_error=repr(exc)[:500])
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
+    note(**gemini_meta(response))
     text = getattr(response, "text", None)
     if not isinstance(text, str) or not text.strip():
+        note(outcome="blocked" if _record_value("block_reason") else "empty")
         raise HTTPException(status_code=502, detail="The model provider returned an empty response.")
     return text
+
+
+def _record_value(key: str):
+    record = _extraction_record.get()
+    return record.get(key) if record else None
+
+
+def gemini_meta(response) -> dict:
+    """Token counts and why the model stopped, for the extraction record."""
+    meta: dict = {}
+    usage = getattr(response, "usage_metadata", None)
+    if usage is not None:
+        meta["tokens_in"] = getattr(usage, "prompt_token_count", None)
+        meta["tokens_out"] = getattr(usage, "candidates_token_count", None)
+        meta["tokens_thinking"] = getattr(usage, "thoughts_token_count", None)
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        reason = getattr(candidates[0], "finish_reason", None)
+        meta["finish_reason"] = getattr(reason, "name", None) or (str(reason) if reason is not None else None)
+    feedback = getattr(response, "prompt_feedback", None)
+    block = getattr(feedback, "block_reason", None) if feedback is not None else None
+    if block is not None:
+        meta["block_reason"] = getattr(block, "name", None) or str(block)
+    return meta
 
 
 def call_openai_compatible(images: list[tuple[bytes, str]], prompt: str, timeout_ms: int = PROVIDER_TIMEOUT_MS) -> str:
@@ -453,17 +518,21 @@ def call_openai_compatible(images: list[tuple[bytes, str]], prompt: str, timeout
             timeout=timeout_ms / 1000,
         )
     except httpx.HTTPError as exc:
-        logger.warning("provider call failed: %r", exc)
+        note(outcome="timeout" if isinstance(exc, httpx.TimeoutException) else "provider_error", provider_error=repr(exc)[:500])
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
     if response.status_code != 200:
-        logger.warning("provider returned %d: %s", response.status_code, response.text[:500])
+        note(outcome="provider_error", provider_error=f"{response.status_code}: {response.text[:500]}")
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.")
     try:
-        text = response.json()["choices"][0]["message"]["content"]
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        logger.warning("provider response malformed: %r", exc)
+        body = response.json()
+        usage = body.get("usage") or {}
+        note(tokens_in=usage.get("prompt_tokens"), tokens_out=usage.get("completion_tokens"), finish_reason=body["choices"][0].get("finish_reason"))
+        text = body["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        note(outcome="provider_error", provider_error=f"malformed response: {exc!r}")
         raise HTTPException(status_code=502, detail="The model provider returned an unexpected response shape.") from exc
     if not isinstance(text, str) or not text.strip():
+        note(outcome="empty")
         raise HTTPException(status_code=502, detail="The model provider returned an empty response.")
     return text
 
@@ -504,6 +573,7 @@ def sanitize_tsv(text: str, columns: tuple[str, str], max_cell: int = 300) -> tu
         else:
             dropped += 1
     if not rows:
+        note(outcome="no_rows")
         raise HTTPException(status_code=502, detail="The model returned no usable card rows.")
     tsv = "\t".join(columns) + "\n" + "\n".join(rows) + "\n"
     if len(tsv.encode("utf-8")) > MAX_TSV_BYTES:
@@ -536,7 +606,7 @@ def parse_json_cards(text: str, keys: tuple[str, str]) -> list[dict] | None:
             if isinstance(value, dict) and any(key in value for key in keys):
                 cards.append(value)
             position = cleaned.find("{", end)
-        logger.warning("model returned invalid JSON; salvaged %d complete cards", len(cards))
+        note(salvaged_cards=len(cards), json_invalid=True)
         return cards
     if isinstance(data, dict):
         data = data.get("cards")
@@ -552,6 +622,15 @@ def model_output_to_tsv(text: str, card_type: str, language_pair: str) -> tuple[
     cards = parse_json_cards(text, card_keys(card_type, language_pair))
     if cards is None:
         return sanitize_tsv(text, columns, max_cell)
+    if not cards:
+        # The model answered, but found nothing to put on cards: most often the
+        # page is in another language than the one picked, or has no vocabulary.
+        note(outcome="no_cards")
+        learned = pair_names(language_pair)[0]
+        raise HTTPException(
+            status_code=502,
+            detail=f"No {learned} vocabulary was found on the page. Check that the page is in {learned} and that the right language and page kind are picked.",
+        )
 
     def cell(value) -> str:
         # JSON strings may hold tabs or line breaks, which TSV cells cannot.
@@ -587,19 +666,52 @@ def run_extraction(request: Request, images: list[UploadFile], card_type: str, l
     # guard_extract counted the request once; every further page counts too.
     for _ in range(len(pages) - 1):
         check_rate_limit(request, install)
+    prompt = build_prompt(card_type, language_pair, len(pages))
+    # One record per model call, success or not: what was asked, what the model
+    # answered and why it ended. Never the images, only their size.
+    record: dict = {
+        "event": "extraction",
+        "request_id": getattr(request.state, "request_id", None),
+        "install": install,
+        "card_type": card_type,
+        "language_pair": language_pair,
+        "pages": len(pages),
+        "image_bytes": sum(len(data) for data, _ in pages),
+        "provider": MODEL_PROVIDER or None,  # call_provider notes the resolved one
+        "model": MODEL,
+        "thinking_level": THINKING_LEVEL,
+        "media_resolution": MEDIA_RESOLUTION,
+        "prompt_sha": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:8],
+    }
+    trace = getattr(request.state, "trace", None)
+    if trace:
+        record["logging.googleapis.com/trace"] = trace
+    token = _extraction_record.set(record)
     started = time.monotonic()
+    raw: str | None = None
     try:
-        raw = call_provider(pages, build_prompt(card_type, language_pair, len(pages)), card_schema(card_type, language_pair))
+        raw = call_provider(pages, prompt, card_schema(card_type, language_pair))
         tsv, dropped = model_output_to_tsv(raw, card_type, language_pair)
-    except HTTPException:
+        record["rows"] = tsv.count("\n") - 1
+        record["dropped"] = dropped
+        record["outcome"] = "truncated" if record.get("finish_reason") == "MAX_TOKENS" else "ok"
+        return tsv, dropped
+    except HTTPException as exc:
+        record.setdefault("outcome", "error")
+        record["error"] = exc.detail
         raise
     except Exception as exc:
+        record.setdefault("outcome", "error")
+        record["error"] = repr(exc)[:500]
         raise HTTPException(status_code=502, detail="The model provider failed to process this page.") from exc
-    logger.info(
-        "extract ok install=%s card_type=%s language_pair=%s pages=%d image_bytes=%d rows=%d dropped=%d seconds=%.1f",
-        install, card_type, language_pair, len(pages), sum(len(data) for data, _ in pages), tsv.count(chr(10)) - 1, dropped, time.monotonic() - started,
-    )
-    return tsv, dropped
+    finally:
+        _extraction_record.reset(token)
+        record["seconds"] = round(time.monotonic() - started, 1)
+        if raw is not None:
+            record["answer"] = raw[:ANSWER_LOG_CHARS]
+            record["answer_chars"] = len(raw)
+        ok = record["outcome"] == "ok"
+        logger.log(logging.INFO if ok else logging.WARNING, "extraction %s", record["outcome"], extra={"fields": record})
 
 
 @app.post("/", include_in_schema=False)
@@ -688,7 +800,15 @@ CONTENT_SECURITY_POLICY = (
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    # The outermost middleware, so every response (also guard_extract's early
+    # errors) carries the request id that the extraction log record has.
+    trace_id = request.headers.get("x-cloud-trace-context", "").split("/")[0]
+    request_id = trace_id[:12] if re.fullmatch(r"[0-9a-f]{16,32}", trace_id) else uuid.uuid4().hex[:12]
+    request.state.request_id = request_id
+    if trace_id and VERTEX_PROJECT and request_id == trace_id[:12]:
+        request.state.trace = f"projects/{VERTEX_PROJECT}/traces/{trace_id}"
     response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
     response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
     # Pairing secrets live in the URL fragment, which browsers never send; no
     # referrer keeps even the path from leaking.

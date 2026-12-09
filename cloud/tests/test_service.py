@@ -1,3 +1,4 @@
+import logging
 import json
 
 import pytest
@@ -407,3 +408,95 @@ def test_provider_timeout_grows_with_pages():
     assert service.provider_timeout_ms(1) == service.PROVIDER_TIMEOUT_MS
     assert service.provider_timeout_ms(3) == service.PROVIDER_TIMEOUT_MS + 2 * service.EXTRA_PAGE_TIMEOUT_MS
     assert service.provider_timeout_ms(100) == service.MAX_PROVIDER_TIMEOUT_MS
+
+
+def test_no_cards_names_the_picked_language():
+    # A page in another language than the one picked comes back as no cards.
+    with pytest.raises(service.HTTPException) as caught:
+        service.model_output_to_tsv('{"cards": []}', "textbook", "en-de")
+    assert caught.value.status_code == 502
+    assert "No English vocabulary" in caught.value.detail
+
+
+def extraction_records(caplog):
+    return [record.fields for record in caplog.records if getattr(record, "fields", {}).get("event") == "extraction"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "outcome"),
+    [
+        ('{"cards": [{"german": "der Baum", "english": "the tree"}]}', 200, "ok"),
+        ('{"cards": []}', 502, "no_cards"),
+        ('{"cards": [{"german": "der Baum", "english": ""}]}', 502, "no_rows"),
+    ],
+)
+def test_each_extraction_logs_one_record_with_the_request_id(client, monkeypatch, caplog, answer, status, outcome):
+    def fake_provider(images, prompt, schema):
+        service.note(tokens_in=1200, tokens_out=40, finish_reason="STOP")
+        return answer
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    with caplog.at_level("INFO", logger="wortkarten.extraction"):
+        response = post_scan(client)
+    assert response.status_code == status
+    [record] = extraction_records(caplog)
+    assert record["request_id"] == response.headers["X-Request-ID"]
+    assert record["outcome"] == outcome
+    assert record["answer"] == answer
+    assert record["language_pair"] == "en-de" and record["card_type"] == "vocabulary"
+    assert record["tokens_in"] == 1200 and record["finish_reason"] == "STOP"
+    assert record["image_bytes"] == len(b"fake image bytes")
+    # The photo itself is never logged.
+    assert "fake image bytes" not in json.dumps(record)
+
+
+def test_truncated_answer_is_logged_as_truncated(client, monkeypatch, caplog):
+    def fake_provider(images, prompt, schema):
+        service.note(finish_reason="MAX_TOKENS")
+        return '{"cards": [{"german": "der Baum", "english": "the tree"}, {"german": "der Hu'
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    with caplog.at_level("INFO", logger="wortkarten.extraction"):
+        response = post_scan(client)
+    assert response.status_code == 200
+    [record] = extraction_records(caplog)
+    assert record["outcome"] == "truncated" and record["json_invalid"] and record["salvaged_cards"] == 1
+
+
+def test_provider_failure_is_logged_without_an_answer(client, monkeypatch, caplog):
+    def fake_provider(images, prompt, schema):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    with caplog.at_level("INFO", logger="wortkarten.extraction"):
+        response = post_scan(client)
+    assert response.status_code == 502
+    [record] = extraction_records(caplog)
+    assert record["outcome"] == "error" and "boom" in record["error"] and "answer" not in record
+
+
+def test_every_response_has_a_request_id(client):
+    assert len(client.get("/health").headers["X-Request-ID"]) == 12
+    # Also the errors guard_extract returns before the endpoint runs.
+    assert post_scan(client, headers={}).headers["X-Request-ID"]
+    traced = client.get("/health", headers={"X-Cloud-Trace-Context": "0123456789abcdef0123456789abcdef/1;o=1"})
+    assert traced.headers["X-Request-ID"] == "0123456789ab"
+
+
+def test_log_lines_are_json():
+    record = logging.LogRecord("wortkarten.extraction", logging.WARNING, __file__, 1, "extraction %s", ("no_cards",), None)
+    record.fields = {"outcome": "no_cards", "answer": "дом"}
+    line = json.loads(service.JsonLogFormatter().format(record))
+    assert line == {"severity": "WARNING", "logger": "wortkarten.extraction", "message": "extraction no_cards", "outcome": "no_cards", "answer": "дом"}
+
+
+def test_prompts_handle_word_lists_with_blank_translation_lines():
+    # A textbook word list with blank lines to fill in: vocabulary mode used to
+    # skip every entry, textbook mode dropped countries and numbers.
+    vocabulary = service.build_prompt("vocabulary", "ru-de")
+    assert "no translation on the page" in vocabulary and "give the German translation yourself" in vocabulary
+    assert "skip it.\n" not in vocabulary
+    textbook = service.build_prompt("textbook", "ru-de")
+    assert "countries and numbers included" in textbook
+    for prompt in (vocabulary, textbook):
+        assert "printed in front of an entry" in prompt

@@ -57,3 +57,5 @@ A request without `card_type` is a vocabulary request. `en-de` and `fr-de` mean 
 ## Errors
 
 Any non-2xx status, timeout, malformed JSON, or invalid TSV is surfaced to the user as an extraction failure. No Anki notes are added when extraction fails.
+
+Every response carries an `X-Request-ID` header naming the service's log record for that call. Clients may show it with server errors (5xx) as a reference; it is optional to read.

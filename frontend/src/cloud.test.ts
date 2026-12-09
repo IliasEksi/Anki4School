@@ -29,3 +29,19 @@ describe('scan form', () => {
     expect(form.get('language_pair')).toBe('fr-de');
   });
 });
+
+describe('service errors', () => {
+  it('keep the request id, and the message names it for server failures', async () => {
+    const { CloudError, extractOnPc } = await import('./cloud');
+    const { message } = await import('./ui');
+    const original = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ detail: 'No English vocabulary was found on the page.' }), { status: 502, headers: { 'X-Request-ID': 'a1b2c3d4e5f6' } });
+    try {
+      const caught = await extractOnPc('token', [new File(['x'], 'p.jpg', { type: 'image/jpeg' })], 'textbook', 'en-de').catch((error: unknown) => error);
+      expect(caught).toBeInstanceOf(CloudError);
+      expect((caught as InstanceType<typeof CloudError>).requestId).toBe('a1b2c3d4e5f6');
+      expect(message(caught)).toBe('No English vocabulary was found on the page. (Ref: a1b2c3d4e5f6)');
+      expect(message(new CloudError('Invalid access code.', 401, 'zzz'))).toBe('Invalid access code.');
+    } finally { globalThis.fetch = original; }
+  });
+});

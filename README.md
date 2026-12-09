@@ -26,6 +26,7 @@ Then photograph a page on the phone, choose what's on it, and tap **Send to the 
 ## Privacy
 
 - The user consents before each photo is sent. The service reads the photo in memory to extract the cards and does not store or log it. The model provider receives the image: review its retention and cost terms.
+- For troubleshooting, the service logs one record per scan in Cloud Logging (kept 30 days by default): the install name, language and page kind, model settings, token counts, the outcome and the model's answer (the card text). Never the photo, only its size.
 - The extracted card text is kept in the cloud (Firestore, EU multi-region by default) only until the PC tab collects it, and for at most 24 hours.
 - The PC browser keeps reviewed pages (card text and Anki note ids, for safe retries) in its own storage for 30 days.
 - The phone's pairing secret is in the link's `#` fragment, which browsers never send to a server. Anyone with that link can send pages to your PC, so don't share it; "Pair a phone again" revokes it.
@@ -39,6 +40,10 @@ All parts run in one Cloud Run service ([`cloud/`](cloud/)): the website, the ex
 3. Issue one access code per user with `PROJECT=<project> cloud/installs.sh add <install-name>`. `installs.sh remove <install-name>` revokes it, and the sessions paired with it, within about a minute; `installs.sh list` shows the install names.
 
 An access code contains the service address, so it only works on the website of that service.
+
+### Troubleshooting a scan
+
+A failed scan shows `Ref: <id>` in the app. `PROJECT=<project> cloud/logs.sh <id>` prints that scan's record: what was picked, the model's settings, tokens, why it stopped (`finish_reason`), the `outcome` and the model's raw answer. `cloud/logs.sh recent` lists the last scans, one per line, and `cloud/logs.sh failures` only the ones that did not end `ok`. Outcomes: `ok`, `truncated` (hit the output limit; complete cards were kept), `no_cards` (the model found nothing, usually the wrong language or page kind picked), `no_rows` (cards without both sides), `empty`, `blocked`, `timeout`, `provider_error`, `error`.
 
 ## Development and tests
 

@@ -13,7 +13,8 @@ export type PcConfig = { token: string; install: string; session: Session | null
 export type PhonePairing = { session_id: string; phone_secret: string };
 
 export class CloudError extends Error {
-  constructor(message: string, readonly status = 0) { super(message); }
+  /** requestId: the service's X-Request-ID, which names this call's log record. */
+  constructor(message: string, readonly status = 0, readonly requestId = '') { super(message); }
 }
 
 function read<T>(key: string): T | null {
@@ -67,7 +68,7 @@ async function call(path: string, init: RequestInit, bearer: string, timeoutMs =
     let detail = `Request failed (${response.status})`;
     try { detail = (await response.json()).detail || detail; } catch { /* keep the status */ }
     if (response.status === 429 && !/page|minute/i.test(detail)) detail = 'Too many pages at once. Wait a minute and try again.';
-    throw new CloudError(detail, response.status);
+    throw new CloudError(detail, response.status, response.headers.get('X-Request-ID') ?? '');
   }
   return response;
 }
