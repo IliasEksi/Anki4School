@@ -1,6 +1,9 @@
 // AnkiConnect, reached directly from the PC's browser tab. Browsers treat
 // http://127.0.0.1 as a secure origin, so the HTTPS page may call it; AnkiConnect
 // itself only answers origins the user allowed through requestPermission.
+// Chrome/Edge additionally gate calls to loopback behind the "local network
+// access" permission (Local Network Access): post() declares the fetch's target
+// address space, and ensureLocalNetworkAccess() asks for that permission.
 import { ankiQuote, NOTE_MODEL, normalize } from './cards';
 
 export const ANKI_URL = 'http://127.0.0.1:8765';
@@ -24,11 +27,22 @@ export function setAnkiApiKey(key: string) {
   try { if (key) localStorage.setItem(API_KEY_STORAGE, key); else localStorage.removeItem(API_KEY_STORAGE); } catch { /* private mode */ }
 }
 
+// RequestInit plus the newer targetAddressSpace option (not yet in TS's DOM
+// lib): declaring the target lets Chrome/Edge treat the call as a local
+// network request, which they allow over HTTP once access is granted.
+type AnkiFetchInit = RequestInit & { targetAddressSpace?: 'local' | 'private' | 'public' };
+
 async function post(body: Record<string, unknown>, timeoutMs: number): Promise<{ result?: unknown; error?: unknown }> {
   let response: Response;
   try {
     // A text/plain body keeps this a "simple" request: no CORS preflight.
-    response = await fetch(ANKI_URL, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+    const init: AnkiFetchInit = {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+      targetAddressSpace: 'local',
+    };
+    response = await fetch(ANKI_URL, init);
   } catch {
     throw new AnkiError(UNREACHABLE, true);
   }
@@ -44,6 +58,23 @@ export const ankiRequest: Anki = async (action, params = {}, timeoutMs = 5000) =
   if (payload.error !== null && payload.error !== undefined) throw new AnkiError(`AnkiConnect error: ${String(payload.error)}`);
   return payload.result;
 };
+
+/** Chrome and Edge (Local Network Access) block a website's requests to
+ *  127.0.0.1 until the user grants the site "local network access". Ask for
+ *  that permission while the user is clicking, so the browser can show its
+ *  prompt; browsers without the permission never block these requests, and a
+ *  call without a user gesture may be refused — the next click retries. */
+export async function ensureLocalNetworkAccess(): Promise<void> {
+  // Permissions.request is Chrome-only and not in TS's DOM lib.
+  type ChromePermissions = Permissions & { request?(descriptor: PermissionDescriptor): Promise<PermissionStatus> };
+  const permissions = (navigator as Navigator & { permissions?: ChromePermissions }).permissions;
+  if (!permissions?.query || !permissions.request) return;
+  const name = 'local-network-access' as PermissionName;
+  try {
+    const status = await permissions.query({ name });
+    if (status.state === 'prompt') await permissions.request({ name });
+  } catch { /* unsupported permission name, or no user gesture yet */ }
+}
 
 export type Permission = { permission: 'granted' | 'denied'; requireApikey?: boolean; version?: number };
 

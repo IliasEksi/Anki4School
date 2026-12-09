@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { ArrowLeft, BookOpen, Check, ChevronDown, CircleAlert, KeyRound, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
-import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, listDecks, requestPermission, setAnkiApiKey, type Deck } from './anki';
+import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, ensureLocalNetworkAccess, listDecks, requestPermission, setAnkiApiKey, type Deck } from './anki';
 import { closeBatch, confirmBatch, createBatch, editEntry, IndexedDbBatchStore, pruneHistory, recheckBatch, setBatchDeck, type Batch, type ConfirmResult, type Entry } from './batches';
 import { ackScan, CloudError, createSession, decodeAccessCode, extractOnPc, loadPcConfig, phoneLink, pollScans, savePcConfig, whoami, type PcConfig } from './cloud';
 import { Banner, LanguagePicker, message, pageLabel, PhotoPicker, plural, stored, store, timeAgo, usePhotos, useSelection } from './ui';
@@ -134,6 +134,8 @@ function AnkiHelp({ anki, onRetry, onKey }: { anki: AnkiState; onRetry: () => vo
           <li>the AnkiConnect add-on is installed (Tools → Add-ons → Get Add-ons, code <span className="mono">2055492159</span>), and Anki was restarted after installing it,</li>
           <li>the browser may access devices on your local network (Chrome and Edge ask once; check the icon at the left of the address bar).</li>
         </ol>
+        {import.meta.env.DEV && !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname) &&
+          <p className="muted small">This dev page is open via the network address, and Chrome blocks local network requests from such non-secure pages. Open <span className="mono">http://localhost:5173</span> on this PC instead.</p>}
         Safari can't reach Anki from a website; use Chrome, Edge or Firefox.</>;
   return <div className="alert alert-warning anki-help" role="status">
     <CircleAlert size={16}/>
@@ -203,6 +205,9 @@ export default function PcApp() {
     // A manual retry shows that something happens; background checks don't flicker.
     if (!silent) setAnki((current) => current.state === 'ok' ? current : { state: 'checking' });
     try {
+      // Chrome/Edge only let this page call 127.0.0.1:8765 after the user grants
+      // "local network access"; ask while the user clicked (e.g. Try again).
+      await ensureLocalNetworkAccess();
       if (!permissionGranted.current) {
         // An allowed site gets its answer at once; a slow answer means Anki is
         // showing its "allow this site?" dialog, so say so.
