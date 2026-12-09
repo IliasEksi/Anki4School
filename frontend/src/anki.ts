@@ -28,9 +28,10 @@ export function setAnkiApiKey(key: string) {
 }
 
 // RequestInit plus the newer targetAddressSpace option (not yet in TS's DOM
-// lib): declaring the target lets Chrome/Edge treat the call as a local
-// network request, which they allow over HTTP once access is granted.
-type AnkiFetchInit = RequestInit & { targetAddressSpace?: 'local' | 'private' | 'public' };
+// lib). 127.0.0.1 is in the "loopback" address space ("local" means private
+// IPs/.local); declaring the matching space lets Chrome/Edge allow the call
+// over HTTP once local network access is granted.
+type AnkiFetchInit = RequestInit & { targetAddressSpace?: 'loopback' | 'local' | 'private' | 'public' };
 
 async function post(body: Record<string, unknown>, timeoutMs: number): Promise<{ result?: unknown; error?: unknown }> {
   let response: Response;
@@ -40,7 +41,7 @@ async function post(body: Record<string, unknown>, timeoutMs: number): Promise<{
       method: 'POST',
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
-      targetAddressSpace: 'local',
+      targetAddressSpace: 'loopback',
     };
     response = await fetch(ANKI_URL, init);
   } catch {
