@@ -1,19 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { pageLabel, resolveSelection, selectionPair } from './ui';
+import { pageKindNote, pageLabel, rememberInstruction, resolveSelection, selectionPair } from './ui';
 
 describe('resolveSelection', () => {
-  it('defaults to English → German vocab sheets', () => {
-    expect(resolveSelection({})).toEqual({ learned: 'en', translation: 'de', cardType: 'vocabulary' });
+  it('defaults to English → German', () => {
+    expect(resolveSelection({})).toEqual({ learned: 'en', translation: 'de' });
   });
 
   it('keeps valid stored choices', () => {
-    const selection = resolveSelection({ language: 'ru', translation: 'en', cardType: 'textbook' });
-    expect(selection).toEqual({ learned: 'ru', translation: 'en', cardType: 'textbook' });
+    const selection = resolveSelection({ language: 'ru', translation: 'en' });
+    expect(selection).toEqual({ learned: 'ru', translation: 'en' });
     expect(selectionPair(selection)).toBe('ru-en');
   });
 
-  it('takes the language from the old stored pair and drops the old Q&A type', () => {
-    expect(resolveSelection({ legacyPair: 'fr-de', cardType: 'qa' })).toEqual({ learned: 'fr', translation: 'de', cardType: 'vocabulary' });
+  it('takes the language from the old stored pair', () => {
+    expect(resolveSelection({ legacyPair: 'fr-de' })).toEqual({ learned: 'fr', translation: 'de' });
   });
 
   it('never translates English into English', () => {
@@ -22,8 +22,29 @@ describe('resolveSelection', () => {
 });
 
 describe('pageLabel', () => {
-  it('names the languages and the page kind', () => {
+  it('names the languages and the detected page kind', () => {
+    expect(pageLabel({ card_type: 'auto', language_pair: 'ru-de', page_kind: 'word_list' })).toBe('Russian → German · Word list');
+    expect(pageLabel({ card_type: 'auto', language_pair: 'ru-de', page_kind: null })).toBe('Russian → German');
+  });
+
+  it('keeps the kind the user picked on older pages', () => {
     expect(pageLabel({ card_type: 'textbook', language_pair: 'ru-de' })).toBe('Russian → German · Textbook page');
     expect(pageLabel({ card_type: 'qa', language_pair: '' })).toBe('Older page');
+  });
+
+  it('says when the model wrote the translations', () => {
+    expect(pageKindNote({ page_kind: 'word_list' })).toContain('the model wrote them');
+    expect(pageKindNote({ page_kind: 'nonsense' })).toBe('');
+    expect(pageKindNote({})).toBe('');
+  });
+});
+
+describe('rememberInstruction', () => {
+  it('keeps the last five, newest first, without repeats', () => {
+    let recent: string[] = [];
+    for (const text of ['a', 'b', 'c', 'd', 'e', 'f']) recent = rememberInstruction(recent, text);
+    expect(recent).toEqual(['f', 'e', 'd', 'c', 'b']);
+    expect(rememberInstruction(recent, '  C ')).toEqual(['C', 'f', 'e', 'd', 'b']);
+    expect(rememberInstruction(recent, '   ')).toBe(recent);
   });
 });

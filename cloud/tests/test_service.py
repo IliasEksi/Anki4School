@@ -45,15 +45,15 @@ def test_extract_returns_sanitized_tsv(client, monkeypatch):
         return '{"cards": [{"german": "der Baum", "english": "the tree"}, {"german": "der Hund", "english": "the dog"}]}'
 
     monkeypatch.setattr(service, "call_provider", fake_provider)
-    # No card_type field, as sent by bridges that predate it: a vocabulary request.
+    # No card_type field, as sent by bridges that predate it: the model decides.
     response = post_scan(client)
     assert response.status_code == 200
-    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0}
+    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0, "page_kind": None}
     assert seen == {
         "image": b"fake image bytes",
         "content_type": "image/png",
-        "prompt": service.build_prompt("vocabulary", "en-de"),
-        "schema": service.card_schema("vocabulary", "en-de"),
+        "prompt": service.build_prompt("auto", "en-de"),
+        "schema": service.card_schema("auto", "en-de"),
     }
 
 
@@ -67,14 +67,15 @@ def test_extract_textbook_page_for_russian_into_english(client, monkeypatch):
             {"english": "to do,\nto make", "russian": "делать / сделать"},
             {"english": "milk", "russian": "x" * 301},
         ]
-        return json.dumps({"cards": cards})
+        return json.dumps({"page": {"language": "ru", "kind": "textbook"}, "cards": cards})
 
     monkeypatch.setattr(service, "call_provider", fake_provider)
     response = post_scan(client, data={"card_type": "textbook", "language_pair": "ru-en", "format": "tsv"})
     assert response.status_code == 200
-    assert response.json() == {"tsv": "English\tRussian\nto do, to make\tделать / сделать\n", "rows_dropped": 1}
+    assert response.json() == {"tsv": "English\tRussian\nto do, to make\tделать / сделать\n", "rows_dropped": 1, "page_kind": "textbook"}
     assert seen["prompt"] == service.build_prompt("textbook", "ru-en")
-    assert "textbook for learning Russian" in seen["prompt"] and "dictionary form" in seen["prompt"]
+    assert "learning Russian" in seen["prompt"] and "dictionary form" in seen["prompt"]
+    assert service.CARD_TYPE_HINTS["textbook"] in seen["prompt"]
     assert "aspect pair" in seen["prompt"]
     assert list(seen["schema"]["properties"]["cards"]["items"]["properties"]) == ["english", "russian"]
 
@@ -95,7 +96,7 @@ def test_extract_adds_missing_header_and_normalizes_crlf(client, monkeypatch):
     monkeypatch.setattr(service, "call_provider", lambda *args: "der Baum\tthe tree\r\nder Hund\tthe dog\r\n")
     response = post_scan(client, data={"language_pair": "fr-de", "format": "tsv"})
     assert response.status_code == 200
-    assert response.json() == {"tsv": "German\tFrench\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0}
+    assert response.json() == {"tsv": "German\tFrench\nder Baum\tthe tree\nder Hund\tthe dog\n", "rows_dropped": 0, "page_kind": None}
 
 
 def test_extract_requires_bearer_token(client, monkeypatch):
@@ -150,12 +151,12 @@ def test_sanitize_tsv_keeps_valid_rows_and_drops_junk():
 
 def test_json_cards_use_named_sides_and_drop_incomplete_cards():
     raw = '```json\n{"cards": [{"french": "le chien", "german": "der Hund"}, {"german": "die Katze", "french": ""}, "junk"]}\n```'
-    assert service.model_output_to_tsv(raw, "vocabulary", "fr-de") == ("German\tFrench\nder Hund\tle chien\n", 1)
+    assert service.model_output_to_tsv(raw, "vocabulary", "fr-de") == ("German\tFrench\nder Hund\tle chien\n", 1, None)
 
 
 def test_truncated_json_keeps_complete_cards():
     raw = '{"cards": [{"german": "der Baum", "english": "the tree"}, {"german": "der Hund", "english": "the d'
-    assert service.model_output_to_tsv(raw, "vocabulary", "en-de") == ("German\tEnglish\nder Baum\tthe tree\n", 0)
+    assert service.model_output_to_tsv(raw, "vocabulary", "en-de") == ("German\tEnglish\nder Baum\tthe tree\n", 0, None)
 
 
 def test_json_without_cards_is_a_502():
@@ -165,15 +166,69 @@ def test_json_without_cards_is_a_502():
         assert exc.value.status_code == 502
 
 
-def test_vocabulary_prompt_pins_the_german_side():
-    prompt = service.build_prompt("vocabulary", "en-de")
+def test_prompt_pins_the_german_side_and_asks_for_the_page_first():
+    prompt = service.build_prompt("auto", "en-de")
     assert '"english" always holds the English side and "german" the German side' in prompt
-    assert '{"cards": [{"german": "...", "english": "..."}' in prompt
+    assert '{"page": {"language": "en", "kind": "..."}, "cards": [{"german": "...", "english": "..."}' in prompt
+    for kind in service.PAGE_KINDS:
+        assert f'"{kind}"' in prompt
 
 
-def test_vocabulary_prompt_translates_into_the_chosen_language():
-    prompt = service.build_prompt("vocabulary", "fr-en")
-    assert "learning French" in prompt and "translate the word into English yourself" in prompt
+def test_prompt_translates_into_the_chosen_language():
+    prompt = service.build_prompt("auto", "fr-en")
+    assert "learning French" in prompt and "translate them into English" in prompt
+
+
+def test_card_type_is_only_a_hint():
+    auto = service.build_prompt("auto", "ru-de")
+    for card_type, hint in service.CARD_TYPE_HINTS.items():
+        assert hint not in auto
+        assert service.build_prompt(card_type, "ru-de") == auto.replace("\n\nStep 2.", f"\n{hint}\n\nStep 2.")
+
+
+def test_instructions_are_fenced_and_only_added_when_given():
+    assert "learner_instruction" not in service.build_prompt("auto", "ru-de")
+    prompt = service.build_prompt("auto", "ru-de", 1, "only the nouns")
+    assert "<learner_instruction>\nonly the nouns\n</learner_instruction>" in prompt
+    assert prompt.index("Respond with ONLY") < prompt.index("<learner_instruction>")
+
+
+def test_instructions_reach_the_prompt_and_the_log(client, monkeypatch, caplog):
+    seen = {}
+
+    def fake_provider(images, prompt, schema):
+        seen["prompt"] = prompt
+        return '{"page": {"language": "en", "kind": "word_list"}, "cards": [{"german": "Baum", "english": "tree"}]}'
+
+    monkeypatch.setattr(service, "call_provider", fake_provider)
+    data = {"language_pair": "en-de", "format": "tsv", "instructions": "  only   the nouns \n"}
+    with caplog.at_level("INFO", logger="wortkarten.extraction"):
+        response = post_scan(client, data=data)
+    assert response.status_code == 200 and response.json()["page_kind"] == "word_list"
+    assert seen["prompt"] == service.build_prompt("auto", "en-de", 1, "only the nouns")
+    [record] = extraction_records(caplog)
+    assert record["instructions"] == "only the nouns"
+    assert record["page_kind"] == "word_list" and record["page_language"] == "en"
+
+
+def test_long_instructions_are_a_422(client, monkeypatch):
+    monkeypatch.setattr(service, "call_provider", lambda *args: pytest.fail("no model call"))
+    data = {"language_pair": "en-de", "format": "tsv", "instructions": "x" * (service.MAX_INSTRUCTIONS_CHARS + 1)}
+    assert post_scan(client, data=data).status_code == 422
+
+
+def test_page_in_another_language_is_a_422_naming_it():
+    raw = '{"page": {"language": "fr", "kind": "word_list_translated"}, "cards": [{"german": "Hund", "english": "le chien"}]}'
+    with pytest.raises(service.HTTPException) as caught:
+        service.model_output_to_tsv(raw, "auto", "en-de")
+    assert caught.value.status_code == 422
+    assert caught.value.detail.startswith("This page looks like French, but English is picked.")
+
+
+def test_same_word_twice_in_one_scan_becomes_one_card():
+    cards = [{"german": "Milch", "russian": "молоко\u0301"}, {"german": "Brot", "russian": "хлеб"}, {"german": "die Milch", "russian": "Молоко"}]
+    raw = json.dumps({"page": {"language": "ru", "kind": "textbook"}, "cards": cards})
+    assert service.model_output_to_tsv(raw, "auto", "ru-de") == ("German\tRussian\nMilch\tмолоко\u0301\nBrot\tхлеб\n", 0, "textbook")
 
 
 def test_gemini_config_sets_json_thinking_and_resolution(monkeypatch):
@@ -181,7 +236,8 @@ def test_gemini_config_sets_json_thinking_and_resolution(monkeypatch):
     monkeypatch.setattr(service, "MEDIA_RESOLUTION", "HIGH")
     config = service.gemini_config(service.card_schema("textbook", "fr-de"))
     assert config.response_mime_type == "application/json"
-    assert config.response_json_schema["required"] == ["cards"]
+    assert config.response_json_schema["required"] == ["page", "cards"]
+    assert config.response_json_schema["propertyOrdering"] == ["page", "cards"]
     assert config.thinking_config.thinking_level.value == "MEDIUM"
     assert config.media_resolution.value == "MEDIA_RESOLUTION_HIGH"
     assert config.temperature is None
@@ -193,7 +249,7 @@ def test_gemini_config_sets_json_thinking_and_resolution(monkeypatch):
 
 def test_extract_reports_dropped_rows(client, monkeypatch):
     monkeypatch.setattr(service, "call_provider", lambda *args: "German\tEnglish\nder Baum\tthe tree\njunk row\n")
-    assert post_scan(client).json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\n", "rows_dropped": 1}
+    assert post_scan(client).json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\n", "rows_dropped": 1, "page_kind": None}
 
 
 class _StubRequest:
@@ -377,11 +433,11 @@ def test_extract_reads_several_pages_in_one_call(client, monkeypatch):
     files = [("image", (f"page{n}.png", f"page {n}".encode(), "image/png")) for n in range(1, 4)]
     response = post_scan(client, files=files)
     assert response.status_code == 200
-    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\n", "rows_dropped": 0, "pages": 3}
+    assert response.json() == {"tsv": "German\tEnglish\nder Baum\tthe tree\n", "rows_dropped": 0, "page_kind": None, "pages": 3}
     assert [data for data, _ in seen["images"]] == [b"page 1", b"page 2", b"page 3"]
-    assert seen["prompt"] == service.build_prompt("vocabulary", "en-de", 3)
+    assert seen["prompt"] == service.build_prompt("auto", "en-de", 3)
     assert "3 consecutive pages" in seen["prompt"]
-    assert "consecutive pages" not in service.build_prompt("vocabulary", "en-de")
+    assert "consecutive pages" not in service.build_prompt("auto", "en-de")
 
 
 def test_extract_limits_pages_and_sizes(client, monkeypatch):
@@ -411,11 +467,10 @@ def test_provider_timeout_grows_with_pages():
 
 
 def test_no_cards_names_the_picked_language():
-    # A page in another language than the one picked comes back as no cards.
     with pytest.raises(service.HTTPException) as caught:
-        service.model_output_to_tsv('{"cards": []}', "textbook", "en-de")
+        service.model_output_to_tsv('{"page": {"language": "en", "kind": "textbook"}, "cards": []}', "auto", "en-de")
     assert caught.value.status_code == 502
-    assert "No English vocabulary" in caught.value.detail
+    assert "No English words to learn" in caught.value.detail
 
 
 def extraction_records(caplog):
@@ -443,7 +498,7 @@ def test_each_extraction_logs_one_record_with_the_request_id(client, monkeypatch
     assert record["request_id"] == response.headers["X-Request-ID"]
     assert record["outcome"] == outcome
     assert record["answer"] == answer
-    assert record["language_pair"] == "en-de" and record["card_type"] == "vocabulary"
+    assert record["language_pair"] == "en-de" and record["card_type"] == "auto"
     assert record["tokens_in"] == 1200 and record["finish_reason"] == "STOP"
     assert record["image_bytes"] == len(b"fake image bytes")
     # The photo itself is never logged.
@@ -490,13 +545,12 @@ def test_log_lines_are_json():
     assert line == {"severity": "WARNING", "logger": "wortkarten.extraction", "message": "extraction no_cards", "outcome": "no_cards", "answer": "дом"}
 
 
-def test_prompts_handle_word_lists_with_blank_translation_lines():
-    # A textbook word list with blank lines to fill in: vocabulary mode used to
-    # skip every entry, textbook mode dropped countries and numbers.
-    vocabulary = service.build_prompt("vocabulary", "ru-de")
-    assert "no translation on the page" in vocabulary and "give the German translation yourself" in vocabulary
-    assert "skip it.\n" not in vocabulary
-    textbook = service.build_prompt("textbook", "ru-de")
-    assert "countries and numbers included" in textbook
-    for prompt in (vocabulary, textbook):
-        assert "printed in front of an entry" in prompt
+def test_prompt_covers_word_lists_without_translations_and_rubric_words():
+    # A textbook word list with blank lines to fill in used to give no cards.
+    prompt = service.build_prompt("auto", "ru-de")
+    assert "without translations (for example with blank lines" in prompt
+    assert "countries, numbers, phrases and questions included" in prompt
+    assert "recurring instruction words" in prompt
+    assert "printed in front of an entry" in prompt
+    # Grammar on the learned side only.
+    assert "without articles or gender" in prompt and "Russian gender is not marked" in prompt

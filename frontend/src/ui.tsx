@@ -2,67 +2,54 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type RefObject } from 'react';
 import { Camera, Check, ChevronLeft, ChevronRight, CircleAlert, ImageUp, LoaderCircle, Plus, X } from 'lucide-react';
 import { addPages, MAX_PAGES, movePage, preparePhoto } from './photo';
-import { isCardType, isPair, LANGUAGE_NAMES, LEARNED_LANGUAGES, pairNames, TRANSLATION_LANGUAGES, type CardType, type Learned, type Pair, type Translation } from './cards';
+import { isCardType, isPageKind, isPair, LANGUAGE_NAMES, LEARNED_LANGUAGES, PAGE_KINDS, pairNames, TRANSLATION_LANGUAGES, type Learned, type Pair, type Translation } from './cards';
 import { CloudError } from './cloud';
 
-// What can be scanned, per language. A new page kind is a new PAGE_TYPES entry
-// listed under the languages that support it.
-export const PAGE_TYPES: Record<CardType, { label: string; detail: string }> = {
-  vocabulary: { label: 'Vocab sheet', detail: 'word list' },
-  textbook: { label: 'Textbook page', detail: 'any page' },
-};
-export const LANGUAGES: { code: Learned; pageTypes: CardType[] }[] = LEARNED_LANGUAGES.map((code) => ({ code, pageTypes: ['vocabulary', 'textbook'] }));
+export const LANGUAGES: { code: Learned }[] = LEARNED_LANGUAGES.map((code) => ({ code }));
 
-export type Selection = { learned: Learned; translation: Translation; cardType: CardType };
+export type Selection = { learned: Learned; translation: Translation };
 const LANGUAGE_KEY = 'wortkarten-language';
 const TRANSLATION_KEY = 'wortkarten-translation';
-const CARD_TYPE_KEY = 'wortkarten-card-type';
 const LEGACY_PAIR_KEY = 'wortkarten-language-pair';
+const INSTRUCTIONS_KEY = 'wortkarten-instructions';
+export const MAX_INSTRUCTIONS_CHARS = 300;
+const RECENT_INSTRUCTIONS = 5;
 
 /** The selection from stored values, with fallbacks for missing, outdated or
- *  impossible ones (a stored 'qa', or learning and translating into English). */
-export function resolveSelection(values: { language?: string | null; translation?: string | null; cardType?: string | null; legacyPair?: string | null }): Selection {
+ *  impossible ones (learning and translating into English). The page kind is
+ *  no longer chosen: the model works it out. */
+export function resolveSelection(values: { language?: string | null; translation?: string | null; legacyPair?: string | null }): Selection {
   const fromLegacy = values.legacyPair === 'fr-de' ? 'fr' : values.legacyPair === 'en-de' ? 'en' : null;
   const language = LANGUAGES.find((option) => option.code === (values.language ?? fromLegacy)) ?? LANGUAGES[0];
-  const cardType = language.pageTypes.find((type) => type === values.cardType) ?? language.pageTypes[0];
   let translation = TRANSLATION_LANGUAGES.find((code) => code === values.translation) ?? TRANSLATION_LANGUAGES[0];
   if (translation === language.code) translation = TRANSLATION_LANGUAGES.find((code) => code !== language.code)!;
-  return { learned: language.code, translation, cardType };
+  return { learned: language.code, translation };
 }
 
 export const selectionPair = (selection: Selection): Pair => `${selection.learned}-${selection.translation}`;
 
-/** The language and page kind chosen on the scan screen, remembered between visits. */
+/** The languages chosen on the scan screen, remembered between visits. */
 export function useSelection() {
   // The user's choices as made; the selection derived from them. Learning
   // English switches the translation to German without forgetting a preferred English.
   const [chosen, setChosen] = useState(() => {
-    const initial = resolveSelection({ language: stored(LANGUAGE_KEY), translation: stored(TRANSLATION_KEY), cardType: stored(CARD_TYPE_KEY), legacyPair: stored(LEGACY_PAIR_KEY) });
-    return { language: initial.learned as string, translation: stored(TRANSLATION_KEY) ?? initial.translation, cardType: initial.cardType as string };
+    const initial = resolveSelection({ language: stored(LANGUAGE_KEY), translation: stored(TRANSLATION_KEY), legacyPair: stored(LEGACY_PAIR_KEY) });
+    return { language: initial.learned as string, translation: stored(TRANSLATION_KEY) ?? initial.translation };
   });
   const selection = resolveSelection(chosen);
   function choose(change: Partial<Selection>) {
-    const next = {
-      language: change.learned ?? chosen.language,
-      translation: change.translation ?? chosen.translation,
-      // A page kind the next language lacks falls back to its first one.
-      cardType: change.cardType ?? chosen.cardType,
-    };
+    const next = { language: change.learned ?? chosen.language, translation: change.translation ?? chosen.translation };
     setChosen(next);
-    store(LANGUAGE_KEY, next.language); store(TRANSLATION_KEY, next.translation); store(CARD_TYPE_KEY, next.cardType);
+    store(LANGUAGE_KEY, next.language); store(TRANSLATION_KEY, next.translation);
   }
-  return { selection, pair: selectionPair(selection), cardType: selection.cardType, choose };
+  return { selection, pair: selectionPair(selection), choose };
 }
 
-/** First the language, then what kind of page of it; plus the translation language. */
+/** The language the page teaches, and the language to translate into. */
 export function LanguagePicker({ selection, onChange, disabled }: { selection: Selection; onChange: (change: Partial<Selection>) => void; disabled?: boolean }) {
-  const language = LANGUAGES.find((option) => option.code === selection.learned) ?? LANGUAGES[0];
   return <div className="picker">
     <div className="segmented" role="radiogroup" aria-label="Language you learn">
       {LANGUAGES.map((option) => <button key={option.code} role="radio" aria-checked={selection.learned === option.code} className={selection.learned === option.code ? 'is-active' : ''} onClick={() => onChange({ learned: option.code })} disabled={disabled}><b>{LANGUAGE_NAMES[option.code]}</b></button>)}
-    </div>
-    <div className="segmented segmented-sub" role="radiogroup" aria-label="What's on the page?">
-      {language.pageTypes.map((type) => <button key={type} role="radio" aria-label={`${PAGE_TYPES[type].label} (${PAGE_TYPES[type].detail})`} aria-checked={selection.cardType === type} className={selection.cardType === type ? 'is-active' : ''} onClick={() => onChange({ cardType: type })} disabled={disabled}><b>{PAGE_TYPES[type].label}</b><small>{PAGE_TYPES[type].detail}</small></button>)}
     </div>
     <label className="translate-into">
       Translate into
@@ -73,11 +60,57 @@ export function LanguagePicker({ selection, onChange, disabled }: { selection: S
   </div>;
 }
 
-/** "Russian → German · Textbook page" for a stored page. */
-export function pageLabel(batch: { card_type: string; language_pair: string }): string {
+/** Recently used instructions, newest first, without repeats. */
+export function rememberInstruction(recent: string[], instruction: string): string[] {
+  const text = instruction.trim().replace(/\s+/g, ' ');
+  if (!text) return recent;
+  return [text, ...recent.filter((item) => item.toLowerCase() !== text.toLowerCase())].slice(0, RECENT_INSTRUCTIONS);
+}
+
+function storedInstructions(): string[] {
+  try {
+    const value: unknown = JSON.parse(stored(INSTRUCTIONS_KEY) ?? '[]');
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').slice(0, RECENT_INSTRUCTIONS) : [];
+  } catch { return []; }
+}
+
+/** The optional instruction for one scan. It starts empty for every scan, so an
+ *  old "only the nouns" is never silently reused; recent ones are one tap away. */
+export function useInstructions() {
+  const [text, setText] = useState('');
+  const [recent, setRecent] = useState(storedInstructions);
+  function used() {
+    const next = rememberInstruction(recent, text);
+    setRecent(next);
+    store(INSTRUCTIONS_KEY, JSON.stringify(next));
+    setText('');
+  }
+  return { text, setText, recent, used };
+}
+
+export function InstructionsField({ instructions, disabled }: { instructions: ReturnType<typeof useInstructions>; disabled?: boolean }) {
+  const { text, setText, recent } = instructions;
+  return <div className="instructions">
+    <label className="field-label" htmlFor="instructions">Instructions <small>(optional)</small></label>
+    <input id="instructions" name="instructions" type="text" value={text} maxLength={MAX_INSTRUCTIONS_CHARS} placeholder="e.g. only the nouns" autoComplete="off" onChange={(event) => setText(event.target.value)} disabled={disabled}/>
+    {recent.length > 0 && <div className="chips" aria-label="Recent instructions">
+      {recent.map((item) => <button key={item} type="button" className={`chip ${item === text.trim() ? 'is-active' : ''}`} onClick={() => setText(item === text.trim() ? '' : item)} disabled={disabled}>{item}</button>)}
+    </div>}
+  </div>;
+}
+
+/** "Russian → German · Word list" for a stored page. */
+export function pageLabel(batch: { card_type: string; language_pair: string; page_kind?: string | null }): string {
   if (!isPair(batch.language_pair) || !isCardType(batch.card_type)) return 'Older page';
   const names = pairNames(batch.language_pair);
-  return `${names.learned} → ${names.translation} · ${PAGE_TYPES[batch.card_type].label}`;
+  const kind = isPageKind(batch.page_kind) ? PAGE_KINDS[batch.page_kind].label
+    : batch.card_type === 'vocabulary' ? 'Word list' : batch.card_type === 'textbook' ? 'Textbook page' : '';
+  return `${names.learned} → ${names.translation}${kind ? ` · ${kind}` : ''}`;
+}
+
+/** What the reviewer should know about how the cards of this page were made. */
+export function pageKindNote(batch: { page_kind?: string | null }): string {
+  return isPageKind(batch.page_kind) ? PAGE_KINDS[batch.page_kind].note : '';
 }
 
 export const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;

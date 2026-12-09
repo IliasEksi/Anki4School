@@ -6,15 +6,22 @@
 export type Learned = 'en' | 'fr' | 'ru';
 export type Translation = 'de' | 'en';
 export type Pair = `${Learned}-${Translation}`;
-// What is on the page. Both make the same word cards:
-// vocabulary: a vocabulary list or sheet, copied as printed.
-// textbook: any page of a language textbook; the model picks the words it teaches.
-export type CardType = 'vocabulary' | 'textbook';
+// What the scan was asked as. All make the same word cards. auto: the model
+// works out the page kind itself (what this site sends now); vocabulary and
+// textbook: batches and scans from before, when the user picked the kind.
+export type CardType = 'auto' | 'vocabulary' | 'textbook';
+// What the model found the page to be.
+export type PageKind = 'word_list_translated' | 'word_list' | 'textbook';
+export const PAGE_KINDS: Record<PageKind, { label: string; note: string }> = {
+  word_list_translated: { label: 'Word list', note: 'Copied from the word list with its translations.' },
+  word_list: { label: 'Word list', note: 'The page had no translations: the model wrote them. Check them before adding.' },
+  textbook: { label: 'Textbook page', note: 'The model picked the words this page needs. Untick any you already know.' },
+};
 
 export const LANGUAGE_NAMES: Record<Learned | Translation, string> = { de: 'German', en: 'English', fr: 'French', ru: 'Russian' };
 export const LEARNED_LANGUAGES: Learned[] = ['en', 'fr', 'ru'];
 export const TRANSLATION_LANGUAGES: Translation[] = ['de', 'en'];
-export const CARD_TYPES: CardType[] = ['vocabulary', 'textbook'];
+export const CARD_TYPES: CardType[] = ['auto', 'vocabulary', 'textbook'];
 export const MAX_CELL_CHARS = 300;
 
 export function isPair(value: unknown): value is Pair {
@@ -25,6 +32,10 @@ export function isPair(value: unknown): value is Pair {
 
 export function isCardType(value: unknown): value is CardType {
   return CARD_TYPES.includes(value as CardType);
+}
+
+export function isPageKind(value: unknown): value is PageKind {
+  return typeof value === 'string' && Object.hasOwn(PAGE_KINDS, value);
 }
 
 export function pairParts(pair: Pair): { learned: Learned; translation: Translation } {

@@ -7,7 +7,7 @@ import { ArrowLeft, BookOpen, Check, ChevronDown, CircleAlert, KeyRound, LoaderC
 import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, listDecks, loopbackAccessState, requestLoopbackAccess, requestPermission, setAnkiApiKey, type Deck } from './anki';
 import { closeBatch, confirmBatch, createBatch, editEntry, IndexedDbBatchStore, pruneHistory, recheckBatch, setBatchDeck, type Batch, type ConfirmResult, type Entry } from './batches';
 import { ackScan, CloudError, createSession, decodeAccessCode, extractOnPc, loadPcConfig, phoneLink, pollScans, savePcConfig, whoami, type PcConfig } from './cloud';
-import { Banner, LanguagePicker, message, pageLabel, PhotoPicker, plural, stored, store, timeAgo, usePhotos, useSelection } from './ui';
+import { Banner, InstructionsField, LanguagePicker, message, pageKindNote, pageLabel, PhotoPicker, plural, stored, store, timeAgo, useInstructions, usePhotos, useSelection } from './ui';
 import { CardError, MAX_CELL_CHARS, pairNames } from './cards';
 
 const DECK_KEY = 'wortkarten-deck-name';
@@ -181,7 +181,8 @@ export default function PcApp() {
   const [createDeckMode, setCreateDeckMode] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const { selection, pair, cardType, choose } = useSelection();
+  const { selection, pair, choose } = useSelection();
+  const instructions = useInstructions();
   const photos = usePhotos(setError);
 
   const configRef = useRef(config);
@@ -438,9 +439,9 @@ export default function PcApp() {
     if (!config || !photos.files.length || !consent) return;
     setBusy(true); setError(''); setNotice('');
     try {
-      const scan = await extractOnPc(config.token, photos.files, cardType, pair);
+      const scan = await extractOnPc(config.token, photos.files, pair, instructions.text);
       const created = await createBatch(batchStore, scan, deckName, 'pc');
-      photos.clear(); setConsent(false);
+      photos.clear(); setConsent(false); instructions.used();
       await loadBatches();
       await openBatch(created.id);
     } catch (caught) {
@@ -566,6 +567,7 @@ export default function PcApp() {
         <div className="scan">
           <LanguagePicker selection={selection} onChange={choose} disabled={busy}/>
           <PhotoPicker photos={photos} busy={busy} onPhone={false}/>
+          <InstructionsField instructions={instructions} disabled={busy}/>
           {photos.files.length > 0 && <label className="check-row">
             <input name="consent" type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy}/>
             <span><b>Send {photos.files.length === 1 ? 'this photo' : `these ${photos.files.length} photos`} to {window.location.host}</b><small>Used once to read the {photos.files.length === 1 ? 'page' : 'pages'}, then discarded.</small></span>
@@ -596,6 +598,7 @@ export default function PcApp() {
         <div>
           <h1>{plural(current.entries.length, noun)} found</h1>
           <small>{pageLabel(current)}{(current.pages ?? 1) > 1 ? ` · ${current.pages} pages` : ''} · {current.source === 'phone' ? 'from the phone' : 'from this PC'}{duplicateCount ? ` · ${duplicateCount} already in deck` : ''}{current.rows_dropped ? ` · ${current.rows_dropped} unreadable rows skipped` : ''}{waiting ? ` · ${waiting} more waiting` : ''}</small>
+          {pageKindNote(current) && <p className="kind-note">{pageKindNote(current)}</p>}
         </div>
         <button className="icon-button review-discard" onClick={() => { if (window.confirm('Discard this page? Cards already added stay in Anki.')) void leaveBatch(true); }} disabled={adding} aria-label="Discard this page" title="Discard this page"><Trash2 size={20}/></button>
       </div>

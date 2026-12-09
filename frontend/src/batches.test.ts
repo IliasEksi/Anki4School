@@ -146,6 +146,14 @@ describe('textbook pages and languages', () => {
     expect(await store.list()).toEqual([]);
   });
 
+  it('keeps the page kind the model detected', async () => {
+    const auto = await createBatch(store, scan('German\tRussian\nMilch\tмолоко\n', { card_type: 'auto', language_pair: 'ru-de', page_kind: 'word_list' }), 'Default', 'phone');
+    expect(auto.card_type).toBe('auto');
+    expect(auto.page_kind).toBe('word_list');
+    const unknownKind = await createBatch(store, scan('German\tRussian\nBrot\tхлеб\n', { card_type: 'auto', language_pair: 'ru-de', page_kind: 'poem' }), 'Default', 'phone');
+    expect(unknownKind.page_kind).toBeNull();
+  });
+
   it('upgrades pages stored by the previous version', async () => {
     const entry = { id: 'e1', german: 'der Baum', other: 'the tree', duplicate: false, duplicate_note_id: null, duplicate_note_fields: {}, state: 'pending', anki_note_id: null };
     const base = { deck_name: 'Default', status: 'preview', source: 'phone', rows_dropped: 0, created_at: new Date().toISOString(), closed: false };
