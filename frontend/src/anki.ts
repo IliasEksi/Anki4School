@@ -2,9 +2,10 @@
 // http://127.0.0.1 as a secure origin, so the HTTPS page may call it; AnkiConnect
 // itself only answers origins the user allowed through requestPermission.
 // Chrome/Edge additionally gate calls to loopback behind the Local Network
-// Access permission ("loopback-network"): post() declares the fetch's target
-// address space, and loopbackAccessState()/requestLoopbackAccess() gate on the
-// permission before any request is fired.
+// Access permission ("loopback-network"). 127.0.0.1 is a secure origin, so no
+// targetAddressSpace is needed (that is for plain-HTTP LAN hosts). post() sends
+// nothing while the permission is still "prompt"; requestLoopbackAccess(), on
+// the user's click, sends the one request that makes Chrome ask.
 import { ankiQuote, NOTE_MODEL, normalize } from './cards';
 
 export const ANKI_URL = 'http://127.0.0.1:8765';
@@ -28,12 +29,6 @@ export function setAnkiApiKey(key: string) {
   try { if (key) localStorage.setItem(API_KEY_STORAGE, key); else localStorage.removeItem(API_KEY_STORAGE); } catch { /* private mode */ }
 }
 
-// RequestInit plus the newer targetAddressSpace option (not yet in TS's DOM
-// lib). 127.0.0.1 is in the "loopback" address space ("local" means private
-// IPs/.local); declaring the matching space lets Chrome/Edge allow the call
-// over HTTP once local network access is granted.
-type AnkiFetchInit = RequestInit & { targetAddressSpace?: 'loopback' | 'local' | 'private' | 'public' };
-
 async function post(body: Record<string, unknown>, timeoutMs: number): Promise<{ result?: unknown; error?: unknown }> {
   // Every path to Anki goes through here (deck polls, duplicate rechecks, adds),
   // so gate here: without loopback access Chrome only logs blocked requests.
@@ -42,13 +37,7 @@ async function post(body: Record<string, unknown>, timeoutMs: number): Promise<{
   let response: Response;
   try {
     // A text/plain body keeps this a "simple" request: no CORS preflight.
-    const init: AnkiFetchInit = {
-      method: 'POST',
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-      targetAddressSpace: 'loopback',
-    };
-    response = await fetch(ANKI_URL, init);
+    response = await fetch(ANKI_URL, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
   } catch {
     throw new AnkiError(UNREACHABLE, true);
   }
@@ -67,15 +56,13 @@ export const ankiRequest: Anki = async (action, params = {}, timeoutMs = 5000) =
 
 export type LoopbackAccess = PermissionState | 'unsupported';
 
-// Permissions.request is Chrome-only and not in TS's DOM lib.
-type ChromePermissions = Permissions & { request?(descriptor: PermissionDescriptor): Promise<PermissionStatus> };
 
 // Chrome 145+ split Local Network Access into granular permissions and
 // "loopback-network" is the one covering 127.0.0.1; "local-network-access" is
 // the older alias (Chrome 142-144). Unknown names reject, so try both.
 const LOOPBACK_PERMISSION_NAMES = ['loopback-network', 'local-network-access'];
 
-async function queryLoopbackAccess(permissions: ChromePermissions): Promise<LoopbackAccess> {
+async function queryLoopbackAccess(permissions: Permissions): Promise<LoopbackAccess> {
   for (const name of LOOPBACK_PERMISSION_NAMES) {
     try { return (await permissions.query({ name: name as PermissionName })).state; } catch { /* name unknown in this browser version */ }
   }
@@ -85,22 +72,20 @@ async function queryLoopbackAccess(permissions: ChromePermissions): Promise<Loop
 /** Loopback permission state without prompting. 'unsupported' means the
  *  browser does not gate local network requests (Firefox, Safari, old Chrome). */
 export async function loopbackAccessState(): Promise<LoopbackAccess> {
-  const permissions = (navigator as Navigator & { permissions?: ChromePermissions }).permissions;
+  const permissions = (navigator as Navigator & { permissions?: Permissions }).permissions;
   if (!permissions?.query) return 'unsupported';
   return queryLoopbackAccess(permissions);
 }
 
 /** Chrome and Edge block a website's requests to 127.0.0.1 until the user
- *  grants loopback access. Call this from a user gesture (a button click) so
- *  the browser shows its prompt; never fire the first request on page load. */
+ *  grants loopback access. There is no API that asks for it (Chrome has no
+ *  Permissions.request): the browser shows its prompt when the page makes a
+ *  request to 127.0.0.1, and holds that request until the user answers. So
+ *  this sends one bare request, from the user's click, and then reads the
+ *  permission again. Whether Anki answered doesn't matter here. */
 export async function requestLoopbackAccess(): Promise<LoopbackAccess> {
-  const permissions = (navigator as Navigator & { permissions?: ChromePermissions }).permissions;
-  if (!permissions?.query || !permissions.request) return 'unsupported';
-  if ((await queryLoopbackAccess(permissions)) !== 'prompt') return queryLoopbackAccess(permissions);
-  for (const name of LOOPBACK_PERMISSION_NAMES) {
-    try { await permissions.request({ name: name as PermissionName }); break; } catch { /* try the next name; also fails without a gesture */ }
-  }
-  return queryLoopbackAccess(permissions);
+  try { await fetch(ANKI_URL, { method: 'POST', body: JSON.stringify({ action: 'version', version: 6 }), signal: AbortSignal.timeout(120_000) }); } catch { /* blocked, or Anki not running */ }
+  return loopbackAccessState();
 }
 
 export type Permission = { permission: 'granted' | 'denied'; requireApikey?: boolean; version?: number };

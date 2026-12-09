@@ -252,8 +252,9 @@ export default function PcApp() {
   // is tied to a real user gesture; only then are requests to Anki fired.
   async function allowLocalAccess() {
     const access = await requestLoopbackAccess();
-    if (access === 'granted') { setAnki({ state: 'checking' }); void connectAnki(); }
-    else setAnki({ state: access === 'denied' ? 'browser-denied' : 'needs-access' });
+    if (access === 'denied') setAnki({ state: 'browser-denied' });
+    else if (access === 'prompt') setAnki({ state: 'needs-access' });
+    else { setAnki({ state: 'checking' }); void connectAnki(); }
   }
 
   // Keeps the chosen deck if it still exists. Only the first list picks a deck
