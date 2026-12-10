@@ -20,6 +20,14 @@ describe('parseTsv', () => {
     expect(parseTsv('German\tEnglish\nder Baum\tthe tree\nDer  Baum\tThe tree\n', 'en-de')).toEqual([['der Baum', 'the tree']]);
   });
 
+  it('knows the new languages and never pairs a language with itself', () => {
+    expect(isPair('de-en')).toBe(true);
+    expect(isPair('pl-de')).toBe(true);
+    expect(isPair('de-de')).toBe(false);
+    expect(cardColumns('de-en')).toEqual(['English', 'German']);
+    expect(parseTsv('German\tSpanish\nder Hund\tel perro\n', 'es-de')).toEqual([['der Hund', 'el perro']]);
+  });
+
   it('uses translation then learned columns for every pair', () => {
     expect(cardColumns('ru-en')).toEqual(['English', 'Russian']);
     expect(cardColumns('fr-de')).toEqual(['German', 'French']);
@@ -30,7 +38,7 @@ describe('parseTsv', () => {
 
   it('knows which pairs exist', () => {
     expect(['en-de', 'fr-de', 'ru-de', 'fr-en', 'ru-en'].every(isPair)).toBe(true);
-    expect(['en-en', 'de-en', 'ru', 'ru-de-x', '', null].some(isPair)).toBe(false);
+    expect(['en-en', 'de-de', 'de-fr', 'ru', 'ru-de-x', '', null].some(isPair)).toBe(false);
   });
 
   it('counts characters, not UTF-16 units', () => {

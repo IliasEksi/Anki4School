@@ -3,7 +3,7 @@
 
 // A language pair is "<learned>-<translation>": the language the user learns
 // (on the page) and the language its words are translated into.
-export type Learned = 'en' | 'fr' | 'ru';
+export type Learned = 'en' | 'fr' | 'ru' | 'de' | 'es' | 'it' | 'pt' | 'nl' | 'pl';
 export type Translation = 'de' | 'en';
 export type Pair = `${Learned}-${Translation}`;
 // What the scan was asked as. All make the same word cards. auto: the model
@@ -18,8 +18,11 @@ export const PAGE_KINDS: Record<PageKind, { label: string; note: string }> = {
   textbook: { label: 'Textbook page', note: 'The model picked the words this page needs. Untick any you already know.' },
 };
 
-export const LANGUAGE_NAMES: Record<Learned | Translation, string> = { de: 'German', en: 'English', fr: 'French', ru: 'Russian' };
-export const LEARNED_LANGUAGES: Learned[] = ['en', 'fr', 'ru'];
+export const LANGUAGE_NAMES: Record<Learned | Translation, string> = {
+  de: 'German', en: 'English', es: 'Spanish', fr: 'French', it: 'Italian', nl: 'Dutch', pl: 'Polish', pt: 'Portuguese', ru: 'Russian',
+};
+// The same order as the service's LEARNED_LANGUAGES; the picker shows them in this order.
+export const LEARNED_LANGUAGES: Learned[] = ['en', 'fr', 'ru', 'de', 'es', 'it', 'pt', 'nl', 'pl'];
 export const TRANSLATION_LANGUAGES: Translation[] = ['de', 'en'];
 export const CARD_TYPES: CardType[] = ['auto', 'vocabulary', 'textbook'];
 export const MAX_CELL_CHARS = 300;

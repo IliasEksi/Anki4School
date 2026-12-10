@@ -5,13 +5,13 @@ Wortkarten turns photos of school pages into Anki cards. It's a website, and the
 - **On the PC**, open the Wortkarten website in Chrome, Edge or Firefox. That tab is the link to Anki: it talks to AnkiConnect on the same PC, shows the cards for review, flags likely duplicates in the chosen deck, and adds only the cards you confirm. Existing notes are never modified or deleted.
 - **On the phone**, open the pairing link shown on the PC (a QR code) once. After that the phone photographs pages and sends them to the cloud service, which reads them with a multimodal model. The cards then appear in the PC tab. The phone and the PC never connect to each other directly, so it works on any network, mobile data included.
 
-Choose the language you learn (English, French or Russian) and the language its words are translated into (German or English), then photograph pages of your course material. The model works out what each page is:
+Choose the language you learn (English, French, Russian, German, Spanish, Italian, Portuguese, Dutch or Polish) and the language its words are translated into (German or English), then photograph pages of your course material. The model works out what each page is:
 
 - **Word list with translations**: the pairs are copied as printed (and translated when the list uses another language than the one you chose).
 - **Word list without translations** (for example with blank lines to fill in): every entry becomes a card, and the model writes the translations. The review says so, so you can check them.
 - **Textbook page**: a reading text, a dialogue, exercises. The model picks the words you need to understand the page and do its exercises, in dictionary form, and skips the book's recurring instruction words (exercise, read, listen…) and names.
 
-Grammar goes on the side of the language you learn (French articles, Russian aspect pairs); the translation side is the plain meaning. A page in another language than the one chosen is refused with a message naming the language found.
+Grammar goes on the side of the language you learn (articles of French, German, Spanish, Italian, Portuguese and Dutch nouns; Russian and Polish aspect pairs); the translation side is the plain meaning. A page in another language than the one chosen is refused with a message naming the language found.
 
 Optionally add an **instruction** for a scan, such as `only the nouns`, `only the words in the blue box` or `add the plural`. The last five instructions are offered as one-tap buttons; the field starts empty for every scan.
 
