@@ -1,6 +1,6 @@
 // An in-memory AnkiConnect for tests: decks, notes, note types, addNotes, sync.
 import type { Anki } from '../anki';
-import { BASE_FIELDS, PREVIOUS_LOOKS } from '../noteModel';
+import { NOTE_MODEL } from '../noteModel';
 
 type Note = { noteId: number; fields: Record<string, { value: string }> };
 
@@ -14,12 +14,6 @@ export function languageNote(noteId: number, word: string, translation: string):
 
 type Model = { fields: string[]; templates: Record<string, { Front: string; Back: string }>; css: string };
 
-/** A Wortkarten Language note type as the site created it before v2. */
-export function previousModel(): Model {
-  const look = PREVIOUS_LOOKS[0];
-  return { fields: [...BASE_FIELDS], templates: Object.fromEntries(look.templates.map((t) => [t.Name, { Front: t.Front, Back: t.Back }])), css: look.css };
-}
-
 export function fakeAnki(options: { notes?: Map<number, Note>; decks?: Record<string, number>; models?: string[]; modelDetails?: Record<string, Model> } = {}) {
   const notes = options.notes ?? new Map<number, Note>();
   const decks = options.decks ?? { Default: 1 };
@@ -27,7 +21,7 @@ export function fakeAnki(options: { notes?: Map<number, Note>; decks?: Record<st
   const details: Record<string, Model> = options.modelDetails ?? {};
   const model = (name: unknown): Model => {
     const key = String(name);
-    details[key] ??= key === 'Wortkarten Language' ? previousModel() : { fields: ['German', 'English', 'French', 'LanguagePair', 'WortkartenID'], templates: {}, css: '' };
+    details[key] ??= key === NOTE_MODEL.modelName ? { fields: [...NOTE_MODEL.inOrderFields], templates: {}, css: '' } : { fields: ['German', 'English', 'French', 'LanguagePair', 'WortkartenID'], templates: {}, css: '' };
     return details[key];
   };
   const calls = { addNotes: [] as unknown[][], createModel: [] as Record<string, unknown>[], modelFieldAdd: [] as string[], updateModelTemplates: 0, updateModelStyling: 0, sync: 0 };

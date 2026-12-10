@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ensureNoteModel, noteModelStatus, upgradeNoteModel } from './anki';
-import { CURRENT_LOOK, EXTRA_FIELDS, isLook, NOTE_FIELDS, NOTE_MODEL } from './noteModel';
-import { fakeAnki, previousModel } from './test/fakeAnki';
+import { ensureNoteModel } from './anki';
+import { CURRENT_LOOK, NOTE_FIELDS, NOTE_MODEL } from './noteModel';
+import { fakeAnki } from './test/fakeAnki';
 
 /** Enough of Anki's template language for these templates: fields, {{#F}}…{{/F}} and {{FrontSide}}. */
 function render(template: string, fields: Record<string, string>, frontSide = ''): string {
@@ -59,59 +59,18 @@ describe('card templates', () => {
 });
 
 describe('the note type in Anki', () => {
-  it('is created whole, with the current look, when it is missing', async () => {
+  it('is created whole when it is missing', async () => {
     const fake = fakeAnki();
-    expect(await noteModelStatus(fake.anki)).toBeNull();
     await ensureNoteModel(fake.anki);
     expect(fake.calls.createModel).toHaveLength(1);
     expect(fake.details[NOTE_MODEL.modelName].fields).toEqual(NOTE_FIELDS);
-    expect(await noteModelStatus(fake.anki)).toEqual({ missingFields: [], look: 'current' });
+    await ensureNoteModel(fake.anki);
+    expect(fake.calls.createModel).toHaveLength(1);
   });
 
-  it('is not changed in fields when cards are added to an older one', async () => {
-    const fake = fakeAnki({ models: [NOTE_MODEL.modelName] });
-    const status = await ensureNoteModel(fake.anki);
-    expect(status).toEqual({ missingFields: [...EXTRA_FIELDS], look: 'previous' });
-    expect(fake.calls.modelFieldAdd).toEqual([]);
-    expect(fake.calls.updateModelTemplates).toBe(0);
-  });
-
-  it('gets the new fields and look on upgrade, once', async () => {
-    const fake = fakeAnki({ models: [NOTE_MODEL.modelName] });
-    expect(await upgradeNoteModel(fake.anki)).toEqual({ missingFields: [], look: 'current' });
-    expect(fake.calls.modelFieldAdd).toEqual([...EXTRA_FIELDS]);
-    const model = fake.details[NOTE_MODEL.modelName];
-    expect(model.fields).toEqual(NOTE_FIELDS);
-    expect(isLook(model.templates, model.css, CURRENT_LOOK)).toBe(true);
-
-    await upgradeNoteModel(fake.anki);
-    expect(fake.calls.modelFieldAdd).toHaveLength(EXTRA_FIELDS.length);
-    expect(fake.calls.updateModelTemplates).toBe(1);
-  });
-
-  it('keeps templates the user edited, and only adds the fields', async () => {
-    const custom = previousModel();
-    custom.css += '.card { font-size: 40px; }';
-    const fake = fakeAnki({ models: [NOTE_MODEL.modelName], modelDetails: { [NOTE_MODEL.modelName]: custom } });
-    expect((await noteModelStatus(fake.anki))?.look).toBe('custom');
-    expect(await upgradeNoteModel(fake.anki)).toEqual({ missingFields: [], look: 'custom' });
-    expect(custom.fields).toEqual(NOTE_FIELDS);
-    expect(custom.css).toContain('font-size: 40px');
-    expect(fake.calls.updateModelTemplates + fake.calls.updateModelStyling).toBe(0);
-  });
-
-  it('refreshes an old look on its own once the fields are there (no full sync needed)', async () => {
-    const model = { ...previousModel(), fields: [...NOTE_FIELDS] };
-    const fake = fakeAnki({ models: [NOTE_MODEL.modelName], modelDetails: { [NOTE_MODEL.modelName]: model } });
-    expect(await ensureNoteModel(fake.anki)).toEqual({ missingFields: [], look: 'current' });
-    expect(fake.calls.modelFieldAdd).toEqual([]);
-    expect(isLook(model.templates, model.css, CURRENT_LOOK)).toBe(true);
-  });
-
-  it('accepts fields in another order or case, but not a missing base field', async () => {
-    const reordered = { ...previousModel(), fields: ['translation', 'Word', 'Language', 'TranslationLanguage', 'WortkartenID'] };
-    expect((await noteModelStatus(fakeAnki({ models: [NOTE_MODEL.modelName], modelDetails: { [NOTE_MODEL.modelName]: reordered } }).anki))?.missingFields).toEqual([...EXTRA_FIELDS]);
-    const broken = { ...previousModel(), fields: ['Word', 'Translation'] };
-    await expect(noteModelStatus(fakeAnki({ models: [NOTE_MODEL.modelName], modelDetails: { [NOTE_MODEL.modelName]: broken } }).anki)).rejects.toThrow(/incompatible fields/);
+  it('is refused, not changed, when one with other fields exists', async () => {
+    const fake = fakeAnki({ models: [NOTE_MODEL.modelName], modelDetails: { [NOTE_MODEL.modelName]: { fields: ['Word', 'Translation'], templates: {}, css: '' } } });
+    await expect(ensureNoteModel(fake.anki)).rejects.toThrow(/other fields/);
+    expect(fake.details[NOTE_MODEL.modelName].fields).toEqual(['Word', 'Translation']);
   });
 });

@@ -1,11 +1,9 @@
-// The Anki note type the site adds its cards with: fields, card templates and
-// styling. Older installs have the first five fields and the plain look (v1);
-// upgradeNoteModel in anki.ts adds the rest.
+// The Anki note type the site adds its cards with: fields, card templates and styling.
 
-/** The fields every Wortkarten Language note type has had from the start. */
+/** The word, its translation and the site's own bookkeeping. */
 export const BASE_FIELDS = ['Word', 'Translation', 'Language', 'TranslationLanguage', 'WortkartenID'] as const;
 
-/** Added in v2. Empty on older notes; the templates hide what is empty. */
+/** Filled by the enrichment step and TTS; the templates hide what is empty. */
 export const EXTRA_FIELDS = ['PartOfSpeech', 'Gender', 'Grammar', 'Example', 'ExampleTranslation', 'WordAudio', 'ExampleAudio'] as const;
 
 export const NOTE_FIELDS = [...BASE_FIELDS, ...EXTRA_FIELDS];
@@ -20,7 +18,7 @@ export type NoteLook = { templates: CardTemplate[]; css: string };
 const TERM = '<div class="term g-{{Gender}}">{{Word}}{{#Gender}} <span class="gender">{{Gender}}</span>{{/Gender}}{{#WordAudio}} {{WordAudio}}{{/WordAudio}}</div>';
 const EXAMPLE = '{{#Example}}<div class="example">{{Example}}{{#ExampleAudio}} {{ExampleAudio}}{{/ExampleAudio}}</div>{{/Example}}';
 
-/** The current look. Template names stay as in v1: Anki keys templates by name. */
+/** The look. Anki keys templates by name: renaming one makes a new card type. */
 export const CURRENT_LOOK: NoteLook = {
   templates: [
     {
@@ -65,7 +63,7 @@ export const CURRENT_LOOK: NoteLook = {
       ].join('\n'),
     },
   ],
-  css: `/* Wortkarten card style v2. Edit it freely: the site only replaces a style it wrote itself. */
+  css: `/* Wortkarten card style. */
 .card {
   --ink: #1f2420; --muted: #6f766c; --line: #e2e0d8; --soft: rgba(120, 120, 110, .09); --bg: #faf9f5;
   --m: #2861c4; --f: #c0364c; --n: #1f8550; --pl: #7a52b3;
@@ -99,39 +97,9 @@ hr#answer { border: 0; border-top: 1px solid var(--line); margin: 24px auto; max
 }`,
 };
 
-/** Looks the site shipped before, exactly as it wrote them. A note type that
- *  still has one of these gets the current look; any other was edited by hand. */
-export const PREVIOUS_LOOKS: NoteLook[] = [
-  {
-    templates: [
-      {
-        Name: 'Translation → Word',
-        Front: '<div class="label">{{TranslationLanguage}}</div><div class="word">{{Translation}}</div>',
-        Back: '{{FrontSide}}<hr id="answer"><div class="label">{{Language}}</div><div class="word">{{Word}}</div>',
-      },
-      {
-        Name: 'Word → Translation',
-        Front: '<div class="label">{{Language}}</div><div class="word">{{Word}}</div>',
-        Back: '{{FrontSide}}<hr id="answer"><div class="label">{{TranslationLanguage}}</div><div class="word">{{Translation}}</div>',
-      },
-    ],
-    css: '.card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}',
-  },
-];
-
 export const NOTE_MODEL = {
   modelName: 'Wortkarten Language',
   inOrderFields: NOTE_FIELDS,
   cardTemplates: CURRENT_LOOK.templates,
   css: CURRENT_LOOK.css,
 } as const;
-
-/** Whether what Anki has (template name → sides, css) is this look; whitespace is ignored. */
-export function isLook(templates: Record<string, { Front?: string; Back?: string }>, css: string, look: NoteLook): boolean {
-  const squash = (text: string | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
-  if (Object.keys(templates).length !== look.templates.length || squash(css) !== squash(look.css)) return false;
-  return look.templates.every((template) => {
-    const stored = templates[template.Name];
-    return stored !== undefined && squash(stored.Front) === squash(template.Front) && squash(stored.Back) === squash(template.Back);
-  });
-}
