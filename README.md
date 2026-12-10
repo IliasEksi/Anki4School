@@ -15,7 +15,7 @@ Grammar goes on the side of the language you learn (articles of French, German, 
 
 Optionally add an **instruction** for a scan, such as `only the nouns`, `only the words in the blue box` or `add the plural`. The last five instructions are offered as one-tap buttons; the field starts empty for every scan.
 
-Each note (type `Wortkarten Language`, fields `Word`, `Translation`, `Language`, `TranslationLanguage`) creates cards in both directions. Notes added by earlier versions (types `Wortkarten Vocabulary` and `Wortkarten Q&A`) stay as they are and still count when duplicates are checked.
+Each note (type `Wortkarten Language`) creates two cards: *recall* (the word, with its example sentence and audio, asks for the translation) and *production* (the translation and the translated sentence ask for the word, answered with its gender, grammar and sentence). Nouns are coloured by gender where the language has it (m. blue, f. red, n. green), and the cards follow Anki's night mode. Fields: `Word`, `Translation`, `Language`, `TranslationLanguage`, plus `PartOfSpeech`, `Gender`, `Grammar`, `Example`, `ExampleTranslation`, `WordAudio`, `ExampleAudio`; empty ones are hidden. Notes added by earlier versions (types `Wortkarten Vocabulary` and `Wortkarten Q&A`) stay as they are and still count when duplicates are checked.
 
 ## First run
 

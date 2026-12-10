@@ -55,23 +55,6 @@ export function pairNames(pair: Pair): { learned: string; translation: string } 
 // One note type for every pair; the language names travel in the note, so
 // the cards show which language is asked. Notes of the older types
 // (Wortkarten Vocabulary, Wortkarten Q&A) are left as they are.
-export const NOTE_MODEL = {
-  modelName: 'Wortkarten Language',
-  inOrderFields: ['Word', 'Translation', 'Language', 'TranslationLanguage', 'WortkartenID'],
-  cardTemplates: [
-    {
-      Name: 'Translation → Word',
-      Front: '<div class="label">{{TranslationLanguage}}</div><div class="word">{{Translation}}</div>',
-      Back: '{{FrontSide}}<hr id="answer"><div class="label">{{Language}}</div><div class="word">{{Word}}</div>',
-    },
-    {
-      Name: 'Word → Translation',
-      Front: '<div class="label">{{Language}}</div><div class="word">{{Word}}</div>',
-      Back: '{{FrontSide}}<hr id="answer"><div class="label">{{TranslationLanguage}}</div><div class="word">{{Translation}}</div>',
-    },
-  ],
-  css: '.card{font-family:Arial,sans-serif;text-align:center;color:#20251f;background:#faf9f5}.label{font-size:14px;color:#73786e}.word{font-size:30px;margin:20px}',
-} as const;
 
 export class CardError extends Error {}
 

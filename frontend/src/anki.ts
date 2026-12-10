@@ -6,7 +6,8 @@
 // targetAddressSpace is needed (that is for plain-HTTP LAN hosts). post() sends
 // nothing while the permission is still "prompt"; requestLoopbackAccess(), on
 // the user's click, sends the one request that makes Chrome ask.
-import { ankiQuote, NOTE_MODEL, normalize } from './cards';
+import { ankiQuote, normalize } from './cards';
+import { NOTE_MODEL } from './noteModel';
 
 export const ANKI_URL = 'http://127.0.0.1:8765';
 const API_KEY_STORAGE = 'wortkarten-anki-key';
@@ -120,18 +121,20 @@ export async function createDeck(anki: Anki, name: string): Promise<Deck> {
   return { id, name: existing?.name ?? clean };
 }
 
+/** Creates the note type the first time cards are added. A note type of that
+ *  name with other fields is refused rather than changed: changing fields is a
+ *  schema change that would make Anki demand a full sync. */
 export async function ensureNoteModel(anki: Anki): Promise<void> {
-  const spec = NOTE_MODEL;
   const models = await anki('modelNames');
   if (!Array.isArray(models)) throw new AnkiError('AnkiConnect returned an invalid note-model list.');
-  if (models.includes(spec.modelName)) {
-    const fields = await anki('modelFieldNames', { modelName: spec.modelName });
-    if (JSON.stringify(fields) !== JSON.stringify(spec.inOrderFields)) {
-      throw new AnkiError(`The Anki note type '${spec.modelName}' exists with incompatible fields. Rename or repair it in Anki before adding cards.`);
+  if (models.includes(NOTE_MODEL.modelName)) {
+    const fields = await anki('modelFieldNames', { modelName: NOTE_MODEL.modelName });
+    if (JSON.stringify(fields) !== JSON.stringify(NOTE_MODEL.inOrderFields)) {
+      throw new AnkiError(`The Anki note type '${NOTE_MODEL.modelName}' exists with other fields. Rename or delete it in Anki before adding cards.`);
     }
     return;
   }
-  await anki('createModel', { ...spec, inOrderFields: [...spec.inOrderFields], cardTemplates: [...spec.cardTemplates] });
+  await anki('createModel', { ...NOTE_MODEL, inOrderFields: [...NOTE_MODEL.inOrderFields], cardTemplates: [...NOTE_MODEL.cardTemplates] });
 }
 
 type NoteInfo = { noteId: number; fields?: Record<string, { value?: string } | string> };

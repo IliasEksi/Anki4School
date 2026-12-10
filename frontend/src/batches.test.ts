@@ -98,12 +98,12 @@ describe('confirm', () => {
     expect(fake.calls.addNotes).toHaveLength(0);
   });
 
-  it('refuses a note type with incompatible fields', async () => {
+  it('refuses a note type with other fields', async () => {
     const fake = fakeAnki({ models: ['Wortkarten Language'] });
     const original = fake.anki;
     const anki: typeof original = async (action, params, timeout) => action === 'modelFieldNames' ? ['German', 'English'] : original(action, params, timeout);
     const batch = await preview(anki, 'German\tEnglish\nder Baum\tthe tree\n');
-    await expect(confirmBatch(store, anki, batch.id, [batch.entries[0].id])).rejects.toThrow(/incompatible fields/);
+    await expect(confirmBatch(store, anki, batch.id, [batch.entries[0].id])).rejects.toThrow(/other fields/);
   });
 });
 
