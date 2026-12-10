@@ -98,8 +98,12 @@ UNAUTHENTICATED = "unauthenticated"
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 # Language pairs are "<learned>-<translation>": the language on the page the
 # user learns, and the language its words are translated into.
-LANGUAGE_NAMES = {"de": "German", "en": "English", "fr": "French", "ru": "Russian"}
-LEARNED_LANGUAGES = ("en", "fr", "ru")
+LANGUAGE_NAMES = {
+    "de": "German", "en": "English", "es": "Spanish", "fr": "French", "it": "Italian", "nl": "Dutch",
+    "pl": "Polish", "pt": "Portuguese", "ru": "Russian",
+}
+# A new learned language adds its name above, its code here, and its LANGUAGE_RULES entry.
+LEARNED_LANGUAGES = ("en", "fr", "ru", "de", "es", "it", "pt", "nl", "pl")
 TRANSLATION_LANGUAGES = ("de", "en")
 LANGUAGE_PAIRS = tuple(f"{learned}-{translation}" for learned in LEARNED_LANGUAGES for translation in TRANSLATION_LANGUAGES if learned != translation)
 # card_type is only a hint now: the model works out the page kind itself.
@@ -116,7 +120,7 @@ MAX_CELL_CHARS = 300
 MAX_INSTRUCTIONS_CHARS = 300
 # Names for page languages the model may detect, for the mismatch message.
 DETECTED_LANGUAGE_NAMES = {
-    **LANGUAGE_NAMES, "es": "Spanish", "it": "Italian", "pt": "Portuguese", "nl": "Dutch", "pl": "Polish",
+    **LANGUAGE_NAMES,
     "uk": "Ukrainian", "tr": "Turkish", "la": "Latin", "zh": "Chinese", "ja": "Japanese", "ar": "Arabic",
 }
 
@@ -348,7 +352,39 @@ LANGUAGE_RULES = {
         "the nominative singular; adjectives in the masculine form.",
         "Do not add the German or English article of the translation; Russian gender is not marked on the card.",
     ],
+    "de": [
+        "Give every noun with its article, also when the page leaves it out (der Hund, die Lampe, das Kind), "
+        "and its plural ending when the page shows it (der Hund, -e); plural-only nouns as (Pl.). Nouns keep "
+        "their capital letter.",
+        "Give verbs in the infinitive; keep the principal forms of strong or irregular verbs when the page "
+        "shows them (fahren, fuhr, ist gefahren).",
+    ],
+    "es": [
+        "Give nouns with their article (el perro, la casa; el agua (f.) where the article hides the gender) and "
+        "adjectives with the feminine form when it differs (bueno, -a). Verbs in the infinitive.",
+        "Keep accents, ñ and the opening marks ¿ ¡ of questions and exclamations exactly.",
+    ],
+    "it": [
+        "Give nouns with their article (il libro, lo studente, la casa; l'amico (m.), l'amica (f.) where the "
+        "apostrophe hides the gender) and an irregular plural when the page shows it. Adjectives with the "
+        "feminine form when it differs (bello, -a). Verbs in the infinitive.",
+    ],
+    "pt": [
+        "Give nouns with their article (o livro, a casa) and adjectives with the feminine form when it differs "
+        "(bonito, -a). Verbs in the infinitive. Keep accents, ã, õ and ç exactly.",
+    ],
+    "nl": [
+        "Give every noun with de or het, also when the page leaves it out, because it cannot be guessed (de "
+        "tafel, het huis), and its plural when the page shows it. Keep the past forms of strong verbs when the "
+        "page shows them (lopen, liep, gelopen).",
+    ],
+    "pl": [
+        "Give verbs in the infinitive, as an aspect pair (robić / zrobić) when the page shows both; nouns in "
+        "the nominative singular; adjectives in the masculine form. Polish gender is not marked on the card.",
+        "Keep the Polish letters (ą ć ę ł ń ó ś ź ż) exactly.",
+    ],
 }
+assert set(LANGUAGE_RULES) == set(LEARNED_LANGUAGES), "every learned language needs its rules"
 
 
 def build_prompt(card_type: str, language_pair: str, pages: int = 1, instructions: str = "") -> str:

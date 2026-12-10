@@ -16,8 +16,9 @@ describe('resolveSelection', () => {
     expect(resolveSelection({ legacyPair: 'fr-de' })).toEqual({ learned: 'fr', translation: 'de' });
   });
 
-  it('never translates English into English', () => {
+  it('never translates English into English, or German into German', () => {
     expect(resolveSelection({ language: 'en', translation: 'en' }).translation).toBe('de');
+    expect(resolveSelection({ language: 'de', translation: 'de' })).toEqual({ learned: 'de', translation: 'en' });
   });
 });
 

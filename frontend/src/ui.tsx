@@ -48,7 +48,7 @@ export function useSelection() {
 /** The language the page teaches, and the language to translate into. */
 export function LanguagePicker({ selection, onChange, disabled }: { selection: Selection; onChange: (change: Partial<Selection>) => void; disabled?: boolean }) {
   return <div className="picker">
-    <div className="segmented" role="radiogroup" aria-label="Language you learn">
+    <div className="segmented segmented-languages" role="radiogroup" aria-label="Language you learn">
       {LANGUAGES.map((option) => <button key={option.code} role="radio" aria-checked={selection.learned === option.code} className={selection.learned === option.code ? 'is-active' : ''} onClick={() => onChange({ learned: option.code })} disabled={disabled}><b>{LANGUAGE_NAMES[option.code]}</b></button>)}
     </div>
     <label className="translate-into">

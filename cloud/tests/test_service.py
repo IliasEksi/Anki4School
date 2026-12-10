@@ -83,7 +83,8 @@ def test_extract_textbook_page_for_russian_into_english(client, monkeypatch):
 @pytest.mark.parametrize(
     "pair, columns",
     [("en-de", ("German", "English")), ("fr-de", ("German", "French")), ("ru-de", ("German", "Russian")),
-     ("fr-en", ("English", "French")), ("ru-en", ("English", "Russian"))],
+     ("fr-en", ("English", "French")), ("ru-en", ("English", "Russian")), ("de-en", ("English", "German")),
+     ("es-de", ("German", "Spanish")), ("pl-en", ("English", "Polish"))],
 )
 def test_every_pair_has_translation_then_learned_columns(pair, columns):
     for card_type in service.CARD_TYPES:
@@ -554,3 +555,24 @@ def test_prompt_covers_word_lists_without_translations_and_rubric_words():
     assert "printed in front of an entry" in prompt
     # Grammar on the learned side only.
     assert "without articles or gender" in prompt and "Russian gender is not marked" in prompt
+
+
+def test_every_learned_language_has_pairs_and_rules():
+    assert "de-de" not in service.LANGUAGE_PAIRS and "de-en" in service.LANGUAGE_PAIRS
+    # English and German cannot be translated into themselves.
+    assert len(service.LANGUAGE_PAIRS) == 2 * len(service.LEARNED_LANGUAGES) - 2
+    for code in service.LEARNED_LANGUAGES:
+        assert service.LANGUAGE_RULES[code]
+        pair = f"{code}-{'en' if code == 'de' else 'de'}"
+        assert f"learning {service.LANGUAGE_NAMES[code]}" in service.build_prompt("auto", pair)
+    # German learners get every noun with its article; Dutch ones de/het.
+    assert "also when the page leaves it out" in service.build_prompt("auto", "de-en")
+    assert "de or het" in service.build_prompt("auto", "nl-de")
+
+
+def test_page_in_spanish_while_italian_is_picked_names_spanish():
+    raw = '{"page": {"language": "es", "kind": "word_list"}, "cards": [{"german": "Hund", "italian": "il cane"}]}'
+    with pytest.raises(service.HTTPException) as caught:
+        service.model_output_to_tsv(raw, "auto", "it-de")
+    assert caught.value.status_code == 422
+    assert caught.value.detail.startswith("This page looks like Spanish, but Italian is picked.")
