@@ -6,7 +6,8 @@
 // targetAddressSpace is needed (that is for plain-HTTP LAN hosts). post() sends
 // nothing while the permission is still "prompt"; requestLoopbackAccess(), on
 // the user's click, sends the one request that makes Chrome ask.
-import { ankiQuote, NOTE_MODEL, normalize } from './cards';
+import { ankiQuote, normalize } from './cards';
+import { BASE_FIELDS, CURRENT_LOOK, isLook, NOTE_FIELDS, NOTE_MODEL, PREVIOUS_LOOKS } from './noteModel';
 
 export const ANKI_URL = 'http://127.0.0.1:8765';
 const API_KEY_STORAGE = 'wortkarten-anki-key';
@@ -120,18 +121,64 @@ export async function createDeck(anki: Anki, name: string): Promise<Deck> {
   return { id, name: existing?.name ?? clean };
 }
 
-export async function ensureNoteModel(anki: Anki): Promise<void> {
-  const spec = NOTE_MODEL;
+export type NoteModelStatus = {
+  /** v2 fields the note type lacks. Adding them is a schema change: Anki then needs a full sync. */
+  missingFields: string[];
+  /** 'previous': a look the site wrote before (replaced on upgrade); 'custom': edited in Anki, left alone. */
+  look: 'current' | 'previous' | 'custom';
+};
+
+const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/** How the Wortkarten note type in Anki compares with the current one; null when it doesn't exist yet. */
+export async function noteModelStatus(anki: Anki): Promise<NoteModelStatus | null> {
   const models = await anki('modelNames');
   if (!Array.isArray(models)) throw new AnkiError('AnkiConnect returned an invalid note-model list.');
-  if (models.includes(spec.modelName)) {
-    const fields = await anki('modelFieldNames', { modelName: spec.modelName });
-    if (JSON.stringify(fields) !== JSON.stringify(spec.inOrderFields)) {
-      throw new AnkiError(`The Anki note type '${spec.modelName}' exists with incompatible fields. Rename or repair it in Anki before adding cards.`);
-    }
-    return;
+  if (!models.includes(NOTE_MODEL.modelName)) return null;
+  const fields = await anki('modelFieldNames', { modelName: NOTE_MODEL.modelName });
+  if (!Array.isArray(fields) || BASE_FIELDS.some((field) => !fields.some((name) => sameName(String(name), field)))) {
+    throw new AnkiError(`The Anki note type '${NOTE_MODEL.modelName}' exists with incompatible fields. Rename or repair it in Anki before adding cards.`);
   }
-  await anki('createModel', { ...spec, inOrderFields: [...spec.inOrderFields], cardTemplates: [...spec.cardTemplates] });
+  const templates = await anki('modelTemplates', { modelName: NOTE_MODEL.modelName });
+  const styling = await anki('modelStyling', { modelName: NOTE_MODEL.modelName }) as { css?: string } | null;
+  if (!templates || typeof templates !== 'object') throw new AnkiError('AnkiConnect returned invalid card templates.');
+  const stored = templates as Record<string, { Front?: string; Back?: string }>;
+  const css = styling?.css ?? '';
+  const look = isLook(stored, css, CURRENT_LOOK) ? 'current' : PREVIOUS_LOOKS.some((previous) => isLook(stored, css, previous)) ? 'previous' : 'custom';
+  return { missingFields: NOTE_FIELDS.filter((field) => !fields.some((name) => sameName(String(name), field))), look };
+}
+
+async function applyCurrentLook(anki: Anki): Promise<void> {
+  const templates = Object.fromEntries(CURRENT_LOOK.templates.map((template) => [template.Name, { Front: template.Front, Back: template.Back }]));
+  await anki('updateModelTemplates', { model: { name: NOTE_MODEL.modelName, templates } });
+  await anki('updateModelStyling', { model: { name: NOTE_MODEL.modelName, css: CURRENT_LOOK.css } });
+}
+
+/** Makes sure the note type exists before notes are added. Creates it whole when
+ *  missing, and refreshes a look the site wrote itself, but never adds fields:
+ *  that needs a full sync, so it waits for upgradeNoteModel and the user's click. */
+export async function ensureNoteModel(anki: Anki): Promise<NoteModelStatus> {
+  const status = await noteModelStatus(anki);
+  if (!status) {
+    await anki('createModel', { ...NOTE_MODEL, inOrderFields: [...NOTE_MODEL.inOrderFields], cardTemplates: [...NOTE_MODEL.cardTemplates] });
+    return { missingFields: [], look: 'current' };
+  }
+  // A new look may use the new fields: only apply it once they are all there.
+  if (status.look === 'previous' && !status.missingFields.length) {
+    await applyCurrentLook(anki);
+    return { ...status, look: 'current' };
+  }
+  return status;
+}
+
+/** The user's "update the card design": adds the missing fields, then the new
+ *  look unless the templates were edited by hand. Existing notes keep their content. */
+export async function upgradeNoteModel(anki: Anki): Promise<NoteModelStatus> {
+  const status = await noteModelStatus(anki);
+  if (!status) return ensureNoteModel(anki);
+  for (const field of status.missingFields) await anki('modelFieldAdd', { modelName: NOTE_MODEL.modelName, fieldName: field });
+  if (status.look === 'previous') await applyCurrentLook(anki);
+  return { missingFields: [], look: status.look === 'custom' ? 'custom' : 'current' };
 }
 
 type NoteInfo = { noteId: number; fields?: Record<string, { value?: string } | string> };

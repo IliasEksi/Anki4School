@@ -5,7 +5,8 @@
 // WortkartenID field, and before adding, notes with those ids are looked up in
 // Anki, so a lost addNotes answer never creates a note twice.
 import { AnkiError, deckExists, ensureNoteModel, findDuplicates, findManagedNotes, syncToAnkiWeb, type Anki, type Duplicate } from './anki';
-import { CardError, charCount, escapeHtml, isCardType, isPageKind, isPair, MAX_CELL_CHARS, NOTE_MODEL, pairNames, parseTsv, type CardType, type PageKind, type Pair } from './cards';
+import { CardError, charCount, escapeHtml, isCardType, isPageKind, isPair, MAX_CELL_CHARS, pairNames, parseTsv, type CardType, type PageKind, type Pair } from './cards';
+import { NOTE_MODEL } from './noteModel';
 
 export type EntryState = 'pending' | 'adding' | 'added' | 'failed';
 export type Entry = {

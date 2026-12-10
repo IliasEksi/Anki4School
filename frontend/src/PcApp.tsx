@@ -3,9 +3,9 @@
 // the cloud relay, shows them for review and adds the confirmed cards to Anki.
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { ArrowLeft, BookOpen, Check, ChevronDown, CircleAlert, KeyRound, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
-import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, listDecks, loopbackAccessState, requestLoopbackAccess, requestPermission, setAnkiApiKey, type Deck } from './anki';
-import { closeBatch, confirmBatch, createBatch, editEntry, IndexedDbBatchStore, pruneHistory, recheckBatch, setBatchDeck, type Batch, type ConfirmResult, type Entry } from './batches';
+import { ArrowLeft, BookOpen, Check, ChevronDown, CircleAlert, KeyRound, LoaderCircle, Palette, Plus, RefreshCw, ScanLine, Settings, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
+import { AnkiError, ankiApiKey, ankiRequest, createDeck as createAnkiDeck, listDecks, loopbackAccessState, noteModelStatus, requestLoopbackAccess, requestPermission, setAnkiApiKey, upgradeNoteModel, type Deck, type NoteModelStatus } from './anki';
+import { closeBatch, confirmBatch, createBatch, editEntry, IndexedDbBatchStore, pruneHistory, recheckBatch, setBatchDeck, withLock, type Batch, type ConfirmResult, type Entry } from './batches';
 import { ackScan, CloudError, createSession, decodeAccessCode, extractOnPc, loadPcConfig, phoneLink, pollScans, savePcConfig, whoami, type PcConfig } from './cloud';
 import { Banner, InstructionsField, LanguagePicker, message, pageKindNote, pageLabel, PhotoPicker, plural, stored, store, timeAgo, useInstructions, usePhotos, useSelection } from './ui';
 import { CardError, MAX_CELL_CHARS, pairNames } from './cards';
@@ -111,6 +111,28 @@ function SetupCard({ config, onSaved, onClose }: { config: PcConfig | null; onSa
   </section>;
 }
 
+/** Offers the new card design to a note type made before it. Adding fields is a
+ *  schema change in Anki, so it needs the user's go-ahead and a full sync. */
+function CardDesignOffer({ status, busy, onUpgrade, onLater }: { status: NoteModelStatus; busy: boolean; onUpgrade: () => void; onLater: () => void }) {
+  return <div className="info-row card-design" role="region" aria-label="New card design">
+    <Palette size={18}/>
+    <div>
+      <b>New card design for Anki</b>
+      <small>
+        Room for grammar, an example sentence and audio, a cleaner look and a dark mode. This adds {status.missingFields.length} fields to the
+        “Wortkarten Language” note type; the cards you already have keep their words{status.look === 'custom' ? '. You changed its templates yourself, so they stay as they are' : ' and get the new look'}.
+      </small>
+      <small className="card-design-warning">
+        <b>Anki will ask for a one-time full sync</b> the next time it syncs: choose <b>Upload to AnkiWeb</b>. Sync your phone and other devices first, so no reviews are lost.
+      </small>
+      <span className="card-design-actions">
+        <button className="button-secondary" onClick={onUpgrade} disabled={busy}>{busy ? <><LoaderCircle size={18} className="spin"/> Updating…</> : 'Update the note type'}</button>
+        <button className="link-button" onClick={onLater} disabled={busy}>Not now</button>
+      </span>
+    </div>
+  </div>;
+}
+
 function AnkiHelp({ anki, onRetry, onKey, onAllow }: { anki: AnkiState; onRetry: () => void; onKey: (key: string) => void; onAllow: () => void }) {
   const [key, setKey] = useState('');
   if (anki.state === 'ok' || anki.state === 'checking') return null;
@@ -181,6 +203,9 @@ export default function PcApp() {
   const [createDeckMode, setCreateDeckMode] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [cardDesign, setCardDesign] = useState<NoteModelStatus | null>(null);
+  const [cardDesignLater, setCardDesignLater] = useState(false);
+  const [upgrading, setUpgrading] = useState(false);
   const { selection, pair, choose } = useSelection();
   const instructions = useInstructions();
   const photos = usePhotos(setError);
@@ -193,6 +218,7 @@ export default function PcApp() {
   batchRef.current = batch;
   const decksLoaded = useRef(false);
   const permissionGranted = useRef(false);
+  const noteModelChecked = useRef(false);
   const ankiInFlight = useRef(false);
   const polling = useRef(false);
   // Edits save on blur; confirm waits for these so it never adds stale text.
@@ -242,11 +268,30 @@ export default function PcApp() {
       setDecks(nextDecks);
       applyDeckList(nextDecks);
       setAnki({ state: 'ok' });
+      if (!noteModelChecked.current) {
+        noteModelChecked.current = true;
+        // Only an offer: a failure here must not get in the way of adding cards.
+        try { setCardDesign(await noteModelStatus(ankiRequest)); } catch { /* checked again on confirm */ }
+      }
     } catch (caught) {
       if (caught instanceof AnkiError && caught.unreachable) { permissionGranted.current = false; setAnki({ state: 'unreachable' }); }
       else if (/api key/i.test(message(caught))) setAnki({ state: 'needs-key', error: 'AnkiConnect did not accept the API key. Enter it again.' });
       else setAnki({ state: 'error', error: message(caught) });
     } finally { ankiInFlight.current = false; }
+  }
+
+  async function upgradeCardDesign() {
+    setUpgrading(true);
+    setError('');
+    try {
+      const result = await withLock(() => upgradeNoteModel(ankiRequest));
+      setCardDesign(result);
+      setNotice(result.look === 'custom'
+        ? 'The new fields were added. Your own templates were left as they are. When Anki next syncs, choose Upload to AnkiWeb.'
+        : 'Your cards have the new design. When Anki next syncs, choose Upload to AnkiWeb.');
+    } catch (caught) {
+      setError(`Couldn't update the note type: ${message(caught)}`);
+    } finally { setUpgrading(false); }
   }
 
   // Runs on the "Allow access" click, so the browser's loopback-network prompt
@@ -531,6 +576,8 @@ export default function PcApp() {
     const pairingOpen = showPairing || !phoneSeenAt;
     return <section className="scan">
       {ankiHelp}
+      {ankiConnected && cardDesign && cardDesign.missingFields.length > 0 && !cardDesignLater
+        && <CardDesignOffer status={cardDesign} busy={upgrading} onUpgrade={() => void upgradeCardDesign()} onLater={() => setCardDesignLater(true)}/>}
       {cloudProblem && <div className="alert alert-warning" role="status"><CircleAlert size={16}/><span>{cloudProblem}</span></div>}
 
       {openBatches.length > 0 && <div className="inbox">
